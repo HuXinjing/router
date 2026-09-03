@@ -273,7 +273,12 @@ impl ConfigValidator {
         // Validate selectors based on mode
         match mode {
             RoutingMode::Regular { .. } => {
-                if discovery.selector.is_empty() {
+                if discovery.selector.is_empty()
+                    && discovery
+                        .selector_expression
+                        .as_deref()
+                        .is_none_or(str::is_empty)
+                {
                     return Err(ConfigError::ValidationFailed {
                         reason: "Regular mode with service discovery requires a non-empty selector"
                             .to_string(),
@@ -567,6 +572,23 @@ mod tests {
         });
 
         // Should pass validation since service discovery is enabled
+        assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn test_validate_endpoint_slice_existence_selector() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec![],
+            },
+            PolicyConfig::Random,
+        );
+        config.discovery = Some(DiscoveryConfig {
+            enabled: true,
+            selector_expression: Some("runtime.gpustack.ai/workload".to_string()),
+            ..Default::default()
+        });
+
         assert!(ConfigValidator::validate(&config).is_ok());
     }
 

@@ -298,6 +298,9 @@ pub struct DiscoveryConfig {
     pub check_interval_secs: u64,
     /// Regular mode selector
     pub selector: HashMap<String, String>,
+    /// Raw Kubernetes label-selector expression, including existence selectors.
+    #[serde(default)]
+    pub selector_expression: Option<String>,
     /// PD mode prefill selector
     pub prefill_selector: HashMap<String, String>,
     /// PD mode decode selector
@@ -314,6 +317,7 @@ impl Default for DiscoveryConfig {
             port: 8000,
             check_interval_secs: 120,
             selector: HashMap::new(),
+            selector_expression: None,
             prefill_selector: HashMap::new(),
             decode_selector: HashMap::new(),
             bootstrap_port_annotation: "vllm.ai/bootstrap-port".to_string(),
@@ -842,6 +846,7 @@ mod tests {
             port: 9000,
             check_interval_secs: 30,
             selector: selector.clone(),
+            selector_expression: Some("app=vllm,role=worker".to_string()),
             prefill_selector: selector.clone(),
             decode_selector: selector.clone(),
             bootstrap_port_annotation: "custom.io/port".to_string(),
@@ -1181,6 +1186,7 @@ mod tests {
                 port: 8443,
                 check_interval_secs: 120,
                 selector: selectors.clone(),
+                selector_expression: Some("env=prod,version=v1".to_string()),
                 prefill_selector: selectors.clone(),
                 decode_selector: selectors,
                 bootstrap_port_annotation: "mycompany.io/bootstrap".to_string(),

@@ -1,1 +1,1 @@
-__version__ = "0.1.15+neoway.1"
+__version__ = "0.1.15+neoway.2"

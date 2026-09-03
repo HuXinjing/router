@@ -500,6 +500,11 @@ impl CliArgs {
                 port: self.service_discovery_port,
                 check_interval_secs: 60,
                 selector: Self::parse_selector(&self.selector),
+                selector_expression: if self.selector.is_empty() {
+                    None
+                } else {
+                    Some(self.selector.join(","))
+                },
                 prefill_selector: Self::parse_selector(&self.prefill_selector),
                 decode_selector: Self::parse_selector(&self.decode_selector),
                 bootstrap_port_annotation: "vllm.ai/bootstrap-port".to_string(),

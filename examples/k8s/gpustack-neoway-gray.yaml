@@ -1,0 +1,181 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vllm-router-neoway
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vllm-router
+  namespace: vllm-router-neoway
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: endpointslice-reader
+  namespace: gpustack-system
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vllm-router-neoway-endpointslice-reader
+  namespace: gpustack-system
+subjects:
+  - kind: ServiceAccount
+    name: vllm-router
+    namespace: vllm-router-neoway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: endpointslice-reader
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: vllm-router-neoway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: docker.io/library/redis:7.4-alpine
+          imagePullPolicy: IfNotPresent
+          args: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: data
+          hostPath:
+            path: /data/ai-infra/vllm-router/redis
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: vllm-router-neoway
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multimodal-vllm-router
+  namespace: vllm-router-neoway
+spec:
+  replicas: 2
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: multimodal-vllm-router
+  template:
+    metadata:
+      labels:
+        app: multimodal-vllm-router
+    spec:
+      serviceAccountName: vllm-router
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: router
+          image: docker.io/library/vllm-router:0.1.15-neoway.2
+          imagePullPolicy: Never
+          command: ["vllm-router"]
+          args:
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8080"
+            - --policy
+            - affinity
+            - --service-discovery
+            - --service-discovery-resource
+            - endpoint-slice
+            - --service-discovery-namespace
+            - gpustack-system
+            - --selector
+            - runtime.gpustack.ai/workload
+            - --service-discovery-discover-models
+            - --service-discovery-check-interval-secs
+            - "5"
+            - --enable-resource-affinity
+            - --resource-affinity-redis-url
+            - redis://redis.vllm-router-neoway.svc.cluster.local:6379
+            - --resource-affinity-ttl-secs
+            - "86400"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readiness
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /liveness
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: multimodal-vllm-router
+  namespace: vllm-router-neoway
+spec:
+  type: NodePort
+  selector:
+    app: multimodal-vllm-router
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      nodePort: 30820
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: multimodal-vllm-router
+  namespace: vllm-router-neoway
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: multimodal-vllm-router

@@ -1,5 +1,5 @@
 # Dockerfile for vllm-router
-FROM rustlang/rust:nightly-bullseye as rust-builder
+FROM rustlang/rust:nightly-bullseye@sha256:93b60177e56c6d8b30b514c981d97464b975d2c1e8bad861fb007fb248685e83 AS rust-builder
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
@@ -19,7 +19,7 @@ COPY src ./src
 RUN cargo build --release
 
 # Python stage with Rust binary
-FROM python:3.12-slim-bullseye
+FROM python:3.12-slim-bullseye@sha256:411fa4dcfdce7e7a3057c45662beba9dcd4fa36b2e50a2bfcd6c9333e59bf0db
 
 # Install system dependencies
 RUN apt-get update && apt upgrade -y && apt-get install -y \

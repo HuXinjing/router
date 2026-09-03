@@ -1,30 +1,26 @@
 # Neoway vLLM Router 使用手册
 
-适用版本：`vllm-router:0.1.15-neoway.1`
+适用版本：`vllm-router:0.1.15-neoway.2`
 
 ## 1. 文件和镜像
 
 镜像归档：
 
 ```text
-/data/ai-infra/images/vllm-router/neoway/vllm-router-0.1.15-neoway.1.tar.gz
+/data/ai-infra/images/vllm-router/neoway/vllm-router-0.1.15-neoway.2.tar.gz
 ```
 
 校验与导入：
 
 ```bash
 cd /data/ai-infra/images/vllm-router/neoway
-sha256sum vllm-router-0.1.15-neoway.1.tar.gz
-gzip -t vllm-router-0.1.15-neoway.1.tar.gz
-gzip -dc vllm-router-0.1.15-neoway.1.tar.gz | docker load
-docker run --rm vllm-router:0.1.15-neoway.1 vllm-router --version
+sha256sum vllm-router-0.1.15-neoway.2.tar.gz
+gzip -t vllm-router-0.1.15-neoway.2.tar.gz
+gzip -dc vllm-router-0.1.15-neoway.2.tar.gz | docker load
+docker run --rm vllm-router:0.1.15-neoway.2 vllm-router --version
 ```
 
-归档 SHA-256：
-
-```text
-27201bc2ff052405961f1b1b8087e894f72dcab733186dda694935d786b0c0d6
-```
+归档 SHA-256 请以同目录交付的 `SHA256SUMS` 为准。
 
 ## 2. 解决的问题
 

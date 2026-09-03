@@ -29,7 +29,7 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt};
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -1539,7 +1539,35 @@ impl RouterTrait for Router {
     }
 
     async fn get_models(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "v1/models").await
+        let workers = self.worker_registry.get_all();
+        let has_discovered_models = workers.iter().any(|worker| worker.model_id() != "unknown");
+
+        // Preserve the official router's proxy behavior for static worker URLs.
+        // Dynamically discovered workers carry model_id metadata, allowing this
+        // router to return a stable, deduplicated view without querying one
+        // arbitrarily selected backend.
+        if !has_discovered_models {
+            return self.proxy_get_request(req, "v1/models").await;
+        }
+
+        let model_ids = workers
+            .iter()
+            .filter(|worker| worker.is_healthy() && worker.model_id() != "unknown")
+            .map(|worker| worker.model_id().to_string())
+            .collect::<BTreeSet<_>>();
+        let data = model_ids
+            .into_iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "vllm-router"
+                })
+            })
+            .collect::<Vec<_>>();
+
+        Json(serde_json::json!({"object": "list", "data": data})).into_response()
     }
 
     async fn get_model_info(&self, req: Request<Body>) -> Response {
@@ -2245,6 +2273,41 @@ mod tests {
         assert_eq!(urls.len(), 2);
         assert!(urls.contains(&"http://worker1:8080".to_string()));
         assert!(urls.contains(&"http://worker2:8080".to_string()));
+    }
+
+    #[tokio::test]
+    async fn discovered_models_are_aggregated_deduplicated_and_health_filtered() {
+        let router = create_test_regular_router();
+        for (url, model, healthy) in [
+            ("http://qwen-a:8080", "qwen", true),
+            ("http://qwen-b:8080", "qwen", true),
+            ("http://flux:8080", "flux", true),
+            ("http://h3:8080", "h3", false),
+        ] {
+            let mut labels = HashMap::new();
+            labels.insert("model_id".to_string(), model.to_string());
+            let worker = Arc::new(
+                BasicWorker::new(url.to_string(), WorkerType::Regular).with_labels(labels),
+            );
+            worker.set_healthy(healthy);
+            router.worker_registry.register(worker);
+        }
+
+        let request = Request::builder()
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.get_models(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let ids = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["flux", "qwen"]);
     }
 
     #[test]
