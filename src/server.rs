@@ -110,40 +110,7 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
         return response;
     }
 
-    // Extract path and method
-    let path = req.uri().path().to_string();
-    let method = req.method().clone();
-
-    // Read body
-    let body_bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to read request body: {}", e),
-            )
-                .into_response()
-        }
-    };
-
-    // Parse body as JSON
-    let body_json: serde_json::Value = if body_bytes.is_empty() {
-        serde_json::Value::Null
-    } else {
-        match serde_json::from_slice(&body_bytes) {
-            Ok(json) => json,
-            Err(e) => {
-                return (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e))
-                    .into_response()
-            }
-        }
-    };
-
-    // Route through transparent proxy
-    state
-        .router
-        .route_transparent(Some(&headers), &path, &method, body_json)
-        .await
+    state.router.route_raw(req).await
 }
 
 // Health check endpoints
@@ -251,7 +218,8 @@ async fn v1_chat_completions(
         return response;
     }
 
-    state.router.route_chat(Some(&headers), &body, None).await
+    let model = body.model.as_deref();
+    state.router.route_chat(Some(&headers), &body, model).await
 }
 
 async fn v1_completions(
@@ -263,9 +231,10 @@ async fn v1_completions(
         return response;
     }
 
+    let model = body.model.as_deref();
     state
         .router
-        .route_completion(Some(&headers), &body, None)
+        .route_completion(Some(&headers), &body, model)
         .await
 }
 
@@ -320,9 +289,10 @@ async fn v1_embeddings(
         return response;
     }
 
+    let model = body.model.as_deref();
     state
         .router
-        .route_embeddings(Some(&headers), &body, None)
+        .route_embeddings(Some(&headers), &body, model)
         .await
 }
 

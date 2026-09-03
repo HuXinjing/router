@@ -80,6 +80,26 @@ pub struct RouterConfig {
     /// KV connector type for PD disaggregation
     #[serde(default)]
     pub kv_connector: KvConnector,
+    /// Stateful ownership for asynchronous resources such as video jobs.
+    #[serde(default)]
+    pub resource_affinity: ResourceAffinityConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceAffinityConfig {
+    pub enabled: bool,
+    pub ttl_secs: u64,
+    pub redis_url: Option<String>,
+}
+
+impl Default for ResourceAffinityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl_secs: 86_400,
+            redis_url: None,
+        }
+    }
 }
 
 fn default_profile_timeout_secs() -> u64 {
@@ -212,6 +232,9 @@ impl RoutingMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum PolicyConfig {
+    #[serde(rename = "affinity")]
+    Affinity,
+
     #[serde(rename = "random")]
     Random,
 
@@ -251,6 +274,7 @@ pub enum PolicyConfig {
 impl PolicyConfig {
     pub fn name(&self) -> &'static str {
         match self {
+            PolicyConfig::Affinity => "affinity",
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
             PolicyConfig::CacheAware { .. } => "cache_aware",
@@ -479,6 +503,7 @@ impl Default for RouterConfig {
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
+            resource_affinity: ResourceAffinityConfig::default(),
         }
     }
 }
@@ -1053,6 +1078,7 @@ mod tests {
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
+            resource_affinity: ResourceAffinityConfig::default(),
         };
 
         assert!(config.mode.is_pd_mode());
@@ -1119,6 +1145,7 @@ mod tests {
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
+            resource_affinity: ResourceAffinityConfig::default(),
         };
 
         assert!(!config.mode.is_pd_mode());
@@ -1181,6 +1208,7 @@ mod tests {
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
+            resource_affinity: ResourceAffinityConfig::default(),
         };
 
         assert!(config.has_service_discovery());

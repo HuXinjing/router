@@ -225,6 +225,50 @@ For detailed configuration options, hash key priorities, and usage examples, see
 
 Automatic worker discovery and management in Kubernetes environments.
 
+#### EndpointSlice discovery (dynamic ports and multi-model workers)
+
+Use EndpointSlices when replicas may expose different ports, including
+`hostNetwork` deployments. The router resolves each ready endpoint address and
+port, then learns its model identity from the OpenAI-compatible `/v1/models`
+endpoint:
+
+```bash
+vllm-router \
+    --service-discovery \
+    --service-discovery-resource endpoint-slice \
+    --service-discovery-namespace models \
+    --selector 'app.kubernetes.io/part-of=inference' \
+    --service-discovery-discover-models \
+    --service-discovery-check-interval-secs 5 \
+    --policy affinity
+```
+
+If an EndpointSlice exposes more than one TCP port, select one explicitly with
+`--service-discovery-port-name`. Without this option, discovery accepts exactly
+one usable TCP port and rejects ambiguous slices.
+
+The `affinity` policy uses rendezvous hashing when a session/user key is
+present and power-of-two load balancing otherwise. This replaces deployments
+that previously needed two router processes solely to switch policy based on
+`X-Session-ID`.
+
+Large JSON and multipart fallback routes preserve the original request bytes
+and stream both directions. For multipart uploads, put the `model` form field
+within the first 1 MiB (normally before file parts), or have a trusted gateway
+set `X-VLLM-Model`.
+
+Asynchronous OpenAI video resource ownership can be enabled with:
+
+```bash
+--enable-resource-affinity \
+--resource-affinity-redis-url redis://redis:6379 \
+--resource-affinity-ttl-secs 86400
+```
+
+This binds `/v1/videos/{video_id}` follow-up, content, and delete requests to
+the worker that handled `POST /v1/videos`. Omit the Redis URL only for a
+single-router development deployment; the fallback store is process-local.
+
 #### Basic Service Discovery
 
 ```bash

@@ -20,6 +20,14 @@ impl ConfigValidator {
         Self::validate_policy(&config.policy)?;
         Self::validate_server_settings(config)?;
 
+        if config.resource_affinity.enabled && config.resource_affinity.ttl_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "resource_affinity.ttl_secs".to_string(),
+                value: "0".to_string(),
+                reason: "Must be greater than zero when resource affinity is enabled".to_string(),
+            });
+        }
+
         if let Some(discovery) = &config.discovery {
             Self::validate_discovery(discovery, &config.mode)?;
         }
@@ -126,7 +134,7 @@ impl ConfigValidator {
     /// Validate policy configuration
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin => {
+            PolicyConfig::Affinity | PolicyConfig::Random | PolicyConfig::RoundRobin => {
                 // No specific validation needed
             }
             PolicyConfig::CacheAware {

@@ -1,9 +1,9 @@
 use crate::routers::RouterTrait;
 
 use futures::{StreamExt, TryStreamExt};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::{core::v1::Pod, discovery::v1::EndpointSlice};
 use kube::{
-    api::Api,
+    api::{Api, ListParams},
     runtime::watcher::{watcher, Config},
     runtime::WatchStreamExt,
     Client,
@@ -26,12 +26,27 @@ pub struct ServiceDiscoveryConfig {
     pub check_interval: Duration,
     pub port: u16,
     pub namespace: Option<String>,
+    /// Kubernetes resource used to resolve worker endpoints.
+    pub resource: DiscoveryResource,
+    /// Optional EndpointSlice port name. None requires exactly one usable TCP port.
+    pub endpoint_slice_port_name: Option<String>,
+    /// Discover model identity through the OpenAI-compatible `/v1/models` endpoint.
+    pub discover_models: bool,
+    /// Raw Kubernetes label-selector expression used for server-side filtering.
+    pub selector_expression: Option<String>,
     // PD mode specific configuration
     pub pd_mode: bool,
     pub prefill_selector: HashMap<String, String>,
     pub decode_selector: HashMap<String, String>,
     // Bootstrap port annotation specific to mooncake implementation
     pub bootstrap_port_annotation: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscoveryResource {
+    #[default]
+    Pod,
+    EndpointSlice,
 }
 
 impl Default for ServiceDiscoveryConfig {
@@ -42,11 +57,121 @@ impl Default for ServiceDiscoveryConfig {
             check_interval: Duration::from_secs(60),
             port: 8000,      // Standard port for modern services
             namespace: None, // None means watch all namespaces
+            resource: DiscoveryResource::Pod,
+            endpoint_slice_port_name: None,
+            discover_models: false,
+            selector_expression: None,
             pd_mode: false,
             prefill_selector: HashMap::new(),
             decode_selector: HashMap::new(),
             bootstrap_port_annotation: "vllm.ai/bootstrap-port".to_string(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EndpointTarget {
+    source_id: String,
+    url: String,
+}
+
+fn endpoint_slice_port(slice: &EndpointSlice, requested_name: Option<&str>) -> Result<u16, String> {
+    let ports: Vec<_> = slice
+        .ports
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|port| port.protocol.as_deref().unwrap_or("TCP") == "TCP")
+        .filter(|port| requested_name.is_none_or(|name| port.name.as_deref() == Some(name)))
+        .filter_map(|port| port.port.and_then(|p| u16::try_from(p).ok()))
+        .collect();
+
+    match ports.as_slice() {
+        [port] => Ok(*port),
+        [] => Err(match requested_name {
+            Some(name) => format!("no usable TCP port named '{name}'"),
+            None => "no usable TCP port".to_string(),
+        }),
+        _ => Err(format!(
+            "ambiguous EndpointSlice ports {:?}; configure a port name",
+            ports
+        )),
+    }
+}
+
+fn targets_from_endpoint_slice(
+    slice: &EndpointSlice,
+    requested_port_name: Option<&str>,
+) -> Result<Vec<EndpointTarget>, String> {
+    let port = endpoint_slice_port(slice, requested_port_name)?;
+    let namespace = slice.metadata.namespace.as_deref().unwrap_or("default");
+    let uid = slice
+        .metadata
+        .uid
+        .as_deref()
+        .or(slice.metadata.name.as_deref())
+        .unwrap_or("unknown");
+    let mut targets = Vec::new();
+
+    for (index, endpoint) in slice.endpoints.iter().enumerate() {
+        let ready = endpoint
+            .conditions
+            .as_ref()
+            .and_then(|conditions| conditions.ready)
+            .unwrap_or(true);
+        let serving = endpoint
+            .conditions
+            .as_ref()
+            .and_then(|conditions| conditions.serving)
+            .unwrap_or(ready);
+        let terminating = endpoint
+            .conditions
+            .as_ref()
+            .and_then(|conditions| conditions.terminating)
+            .unwrap_or(false);
+        if !ready || !serving || terminating {
+            continue;
+        }
+
+        for address in &endpoint.addresses {
+            let ip: IpAddr = address
+                .parse()
+                .map_err(|_| format!("unsupported non-IP endpoint address '{address}'"))?;
+            targets.push(EndpointTarget {
+                source_id: format!("{namespace}/{uid}/{index}/{ip}:{port}"),
+                url: format!("http://{}", SocketAddr::new(ip, port)),
+            });
+        }
+    }
+    Ok(targets)
+}
+
+async fn discover_model_id(client: &reqwest::Client, worker_url: &str) -> Result<String, String> {
+    let response = client
+        .get(format!("{worker_url}/v1/models"))
+        .send()
+        .await
+        .map_err(|e| format!("GET /v1/models failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GET /v1/models returned an error: {e}"))?;
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("invalid /v1/models response: {e}"))?;
+    let models: Vec<&str> = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("id").and_then(serde_json::Value::as_str))
+        .collect();
+    match models.as_slice() {
+        [model] => Ok((*model).to_string()),
+        [] => Err("/v1/models returned no model IDs".to_string()),
+        _ => Err(format!(
+            "/v1/models returned {} model IDs; multi-model endpoints are not yet supported",
+            models.len()
+        )),
     }
 }
 
@@ -193,6 +318,10 @@ pub async fn start_service_discovery(
 
     // Initialize Kubernetes client
     let client = Client::try_default().await?;
+
+    if config.resource == DiscoveryResource::EndpointSlice {
+        return Ok(start_endpoint_slice_discovery(client, config, router));
+    }
 
     // Log the appropriate selectors based on mode
     if config.pd_mode {
@@ -343,6 +472,118 @@ pub async fn start_service_discovery(
     });
 
     Ok(handle)
+}
+
+fn start_endpoint_slice_discovery(
+    client: Client,
+    config: ServiceDiscoveryConfig,
+    router: Arc<dyn RouterTrait>,
+) -> task::JoinHandle<()> {
+    task::spawn(async move {
+        let slices: Api<EndpointSlice> = if let Some(namespace) = &config.namespace {
+            Api::namespaced(client, namespace)
+        } else {
+            Api::all(client)
+        };
+        let model_client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                error!("Failed to create model discovery client: {error}");
+                return;
+            }
+        };
+        let mut managed_urls = HashSet::<String>::new();
+        let interval = std::cmp::max(config.check_interval, Duration::from_secs(1));
+
+        info!(
+            namespace = config.namespace.as_deref().unwrap_or("<all>"),
+            selector = config.selector_expression.as_deref().unwrap_or("<none>"),
+            "Starting EndpointSlice service discovery"
+        );
+
+        loop {
+            let mut params = ListParams::default();
+            if let Some(selector) = config.selector_expression.as_deref() {
+                params = params.labels(selector);
+            }
+
+            match slices.list(&params).await {
+                Ok(list) => {
+                    let mut desired = HashMap::<String, Option<String>>::new();
+                    for slice in list.items {
+                        match targets_from_endpoint_slice(
+                            &slice,
+                            config.endpoint_slice_port_name.as_deref(),
+                        ) {
+                            Ok(targets) => {
+                                for target in targets {
+                                    if managed_urls.contains(&target.url) {
+                                        desired.insert(target.url, None);
+                                        continue;
+                                    }
+                                    let model_id = if config.discover_models {
+                                        match discover_model_id(&model_client, &target.url).await {
+                                            Ok(model) => Some(model),
+                                            Err(error) => {
+                                                warn!(
+                                                    worker_url = target.url,
+                                                    source_id = target.source_id,
+                                                    "Skipping endpoint whose model identity could not be discovered: {error}"
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    desired.insert(target.url, model_id);
+                                }
+                            }
+                            Err(error) => warn!(
+                                endpoint_slice =
+                                    slice.metadata.name.as_deref().unwrap_or("<unknown>"),
+                                "Skipping EndpointSlice: {error}"
+                            ),
+                        }
+                    }
+
+                    for (url, model_id) in &desired {
+                        if managed_urls.contains(url) {
+                            continue;
+                        }
+                        let result = match model_id {
+                            Some(model_id) => router.add_worker_with_model(url, model_id).await,
+                            None => router.add_worker(url).await,
+                        };
+                        match result {
+                            Ok(_) => {
+                                managed_urls.insert(url.clone());
+                                info!(worker_url = url, model_id, "Discovered worker added");
+                            }
+                            Err(error) => {
+                                warn!(worker_url = url, "Failed to add discovered worker: {error}")
+                            }
+                        }
+                    }
+
+                    let stale: Vec<String> = managed_urls
+                        .difference(&desired.keys().cloned().collect())
+                        .cloned()
+                        .collect();
+                    for url in stale {
+                        router.remove_worker(&url);
+                        managed_urls.remove(&url);
+                        info!(worker_url = url, "Discovered worker removed");
+                    }
+                }
+                Err(error) => error!("EndpointSlice reconciliation failed: {error}"),
+            }
+            time::sleep(interval).await;
+        }
+    })
 }
 
 async fn handle_pod_event(
@@ -498,6 +739,90 @@ mod tests {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
+    fn endpoint_slice(value: serde_json::Value) -> EndpointSlice {
+        serde_json::from_value(value).expect("valid EndpointSlice test fixture")
+    }
+
+    #[test]
+    fn endpoint_slice_supports_same_ip_with_different_ports() {
+        let first = endpoint_slice(serde_json::json!({
+            "metadata": {"name": "worker-a", "namespace": "models", "uid": "uid-a"},
+            "addressType": "IPv4",
+            "ports": [{"name": "http-a", "protocol": "TCP", "port": 40039}],
+            "endpoints": [{
+                "addresses": ["192.168.30.100"],
+                "conditions": {"ready": true, "serving": true, "terminating": false}
+            }]
+        }));
+        let second = endpoint_slice(serde_json::json!({
+            "metadata": {"name": "worker-b", "namespace": "models", "uid": "uid-b"},
+            "addressType": "IPv4",
+            "ports": [{"name": "http-b", "protocol": "TCP", "port": 40045}],
+            "endpoints": [{
+                "addresses": ["192.168.30.100"],
+                "conditions": {"ready": true, "serving": true, "terminating": false}
+            }]
+        }));
+
+        assert_eq!(
+            targets_from_endpoint_slice(&first, None).unwrap()[0].url,
+            "http://192.168.30.100:40039"
+        );
+        assert_eq!(
+            targets_from_endpoint_slice(&second, None).unwrap()[0].url,
+            "http://192.168.30.100:40045"
+        );
+    }
+
+    #[test]
+    fn endpoint_slice_excludes_unready_or_terminating_endpoints() {
+        let slice = endpoint_slice(serde_json::json!({
+            "metadata": {"name": "workers", "namespace": "models"},
+            "addressType": "IPv4",
+            "ports": [{"port": 8000}],
+            "endpoints": [
+                {"addresses": ["10.0.0.1"], "conditions": {"ready": false}},
+                {"addresses": ["10.0.0.2"], "conditions": {"ready": true, "serving": true, "terminating": true}},
+                {"addresses": ["10.0.0.3"], "conditions": {"ready": true, "serving": true}}
+            ]
+        }));
+
+        let targets = targets_from_endpoint_slice(&slice, None).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].url, "http://10.0.0.3:8000");
+    }
+
+    #[test]
+    fn endpoint_slice_requires_port_disambiguation() {
+        let slice = endpoint_slice(serde_json::json!({
+            "metadata": {"name": "workers"},
+            "addressType": "IPv4",
+            "ports": [
+                {"name": "http", "protocol": "TCP", "port": 8000},
+                {"name": "metrics", "protocol": "TCP", "port": 9090}
+            ],
+            "endpoints": [{"addresses": ["10.0.0.1"]}]
+        }));
+
+        assert!(endpoint_slice_port(&slice, None).is_err());
+        assert_eq!(endpoint_slice_port(&slice, Some("http")).unwrap(), 8000);
+    }
+
+    #[test]
+    fn endpoint_slice_formats_ipv6_urls() {
+        let slice = endpoint_slice(serde_json::json!({
+            "metadata": {"name": "workers"},
+            "addressType": "IPv6",
+            "ports": [{"port": 8000}],
+            "endpoints": [{"addresses": ["2001:db8::1"]}]
+        }));
+
+        assert_eq!(
+            targets_from_endpoint_slice(&slice, None).unwrap()[0].url,
+            "http://[2001:db8::1]:8000"
+        );
+    }
+
     // Helper function to create a Pod for testing PodInfo::from_pod
     fn create_k8s_pod(
         name: Option<&str>,
@@ -625,6 +950,10 @@ mod tests {
             check_interval: Duration::from_secs(60),
             port: 8080,
             namespace: None,
+            resource: DiscoveryResource::Pod,
+            endpoint_slice_port_name: None,
+            discover_models: false,
+            selector_expression: None,
             pd_mode: true,
             prefill_selector,
             decode_selector,

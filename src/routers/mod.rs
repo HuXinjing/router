@@ -32,6 +32,18 @@ pub trait WorkerManagement: Send + Sync {
     /// Add a worker to the router
     async fn add_worker(&self, worker_url: &str) -> Result<String, String>;
 
+    /// Add a worker with model identity already resolved by a discovery provider.
+    ///
+    /// The default preserves compatibility for router implementations that do not
+    /// maintain a model index. Multi-model routers should override this method.
+    async fn add_worker_with_model(
+        &self,
+        worker_url: &str,
+        _model_id: &str,
+    ) -> Result<String, String> {
+        self.add_worker(worker_url).await
+    }
+
     /// Remove a worker from the router
     fn remove_worker(&self, worker_url: &str);
 
@@ -181,5 +193,37 @@ pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
     ) -> Response {
         // Default: not supported - return 404
         (StatusCode::NOT_FOUND, "Not Found").into_response()
+    }
+
+    /// Route an unmatched request without decoding or reconstructing its body.
+    /// Implementations that support uploads should override this method.
+    async fn route_raw(&self, request: Request<Body>) -> Response {
+        let (parts, body) = request.into_parts();
+        let body = match axum::body::to_bytes(body, 512 * 1024 * 1024).await {
+            Ok(body) => body,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("Failed to read request body: {error}"),
+                )
+                    .into_response()
+            }
+        };
+        let json = if body.is_empty() {
+            serde_json::Value::Null
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(json) => json,
+                Err(error) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid JSON body: {error}"),
+                    )
+                        .into_response()
+                }
+            }
+        };
+        self.route_transparent(Some(&parts.headers), parts.uri.path(), &parts.method, json)
+            .await
     }
 }

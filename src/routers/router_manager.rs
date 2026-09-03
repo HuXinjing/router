@@ -820,6 +820,23 @@ impl RouterTrait for RouterManager {
                 .into_response()
         }
     }
+
+    async fn route_raw(&self, request: Request<Body>) -> Response {
+        let headers = request.headers().clone();
+        let model = headers
+            .get("x-vllm-model")
+            .and_then(|value| value.to_str().ok());
+        let router = self.select_router_for_request(Some(&headers), model);
+        if let Some(router) = router {
+            router.route_raw(request).await
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                "No router available for this request",
+            )
+                .into_response()
+        }
+    }
 }
 
 // Note: get_first_available_router removed - we now properly handle

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+mod affinity;
 mod cache_aware;
 mod consistent_hash;
 mod factory;
@@ -18,6 +19,7 @@ mod registry;
 mod rendezvous_hash;
 mod round_robin;
 
+pub use affinity::AffinityPolicy;
 pub use cache_aware::CacheAwarePolicy;
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;

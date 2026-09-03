@@ -154,6 +154,14 @@ class MockVLLMHandler(BaseHTTPRequestHandler):
             }
             self.send_json_response(200, response)
 
+        elif self.path == "/v1/videos":
+            print("\n[SUCCESS] /v1/videos asynchronous create called")
+            self.send_json_response(200, {
+                "id": "video_mock_123",
+                "object": "video",
+                "status": "queued"
+            })
+
         else:
             # Handle any other POST endpoint (transparent proxy test)
             print(f"\n[SUCCESS] Custom endpoint {self.path} called (transparent proxy)")
@@ -164,6 +172,14 @@ class MockVLLMHandler(BaseHTTPRequestHandler):
                 "server": "mock-vllm-server"
             }
             self.send_json_response(200, response)
+
+    def do_DELETE(self):
+        """Handle resource deletion requests."""
+        self.log_request_info("DELETE")
+        self.send_json_response(200, {
+            "deleted": True,
+            "path": self.path
+        })
 
     def log_message(self, format, *args):
         """Suppress default logging (we do our own)."""

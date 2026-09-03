@@ -104,7 +104,7 @@ mod request_format_tests {
     #[tokio::test]
     async fn test_generate_request_formats() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
-            port: 19001,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,
@@ -154,7 +154,7 @@ mod request_format_tests {
     #[tokio::test]
     async fn test_v1_chat_completions_formats() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
-            port: 19002,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,
@@ -204,7 +204,7 @@ mod request_format_tests {
     #[tokio::test]
     async fn test_v1_completions_formats() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
-            port: 19003,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,
@@ -259,7 +259,7 @@ mod request_format_tests {
     #[tokio::test]
     async fn test_batch_requests() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
-            port: 19004,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,
@@ -295,7 +295,7 @@ mod request_format_tests {
     #[tokio::test]
     async fn test_special_parameters() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
-            port: 19005,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,
@@ -346,7 +346,7 @@ mod request_format_tests {
     #[tokio::test]
     async fn test_error_handling() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
-            port: 19006,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,

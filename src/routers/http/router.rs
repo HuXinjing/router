@@ -13,6 +13,9 @@ use crate::protocols::spec::{
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
 use crate::routers::{RouterTrait, WorkerManagement};
+use crate::state::resource_affinity::{
+    MemoryResourceAffinityStore, RedisResourceAffinityStore, ResourceAffinityStore,
+};
 use axum::body::to_bytes;
 use axum::{
     body::Body,
@@ -23,13 +26,60 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use futures_util::StreamExt;
+use bytes::{Bytes, BytesMut};
+use futures_util::{stream, StreamExt};
 use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, info, warn};
+
+const RAW_ROUTING_PREFIX_LIMIT: usize = 1024 * 1024;
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn multipart_model(prefix: &[u8]) -> Option<String> {
+    let marker = b"name=\"model\"";
+    let marker_pos = find_bytes(prefix, marker)?;
+    let value_start = marker_pos + find_bytes(&prefix[marker_pos..], b"\r\n\r\n")? + 4;
+    let value_end = value_start + find_bytes(&prefix[value_start..], b"\r\n")?;
+    std::str::from_utf8(&prefix[value_start..value_end])
+        .ok()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn json_model(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("model")?
+        .as_str()
+        .map(ToOwned::to_owned)
+}
+
+fn video_resource_id(path: &str) -> Option<&str> {
+    let suffix = path.strip_prefix("/v1/videos/")?;
+    let id = suffix.split('/').next()?;
+    (!id.is_empty() && id != "sync").then_some(id)
+}
+
+fn affinity_scope(headers: &HeaderMap) -> String {
+    let identity = headers
+        .get("x-tenant-id")
+        .or_else(|| headers.get("authorization"))
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("default");
+    format!(
+        "scope-{:016x}",
+        crate::policies::ConsistentHashPolicy::fbi_hash(identity)
+    )
+}
 
 /// Regular router that uses injected load balancing policies
 #[derive(Debug)]
@@ -45,6 +95,8 @@ pub struct Router {
     circuit_breaker_config: CircuitBreakerConfig,
     _worker_loads: Arc<tokio::sync::watch::Receiver<HashMap<String, isize>>>,
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
+    resource_affinity_store: Option<Arc<dyn ResourceAffinityStore>>,
+    resource_affinity_ttl: Duration,
 }
 
 impl Router {
@@ -167,6 +219,16 @@ impl Router {
             None
         };
 
+        let resource_affinity_store: Option<Arc<dyn ResourceAffinityStore>> =
+            if ctx.router_config.resource_affinity.enabled {
+                match ctx.router_config.resource_affinity.redis_url.as_deref() {
+                    Some(url) => Some(RedisResourceAffinityStore::connect(url).await?),
+                    None => Some(MemoryResourceAffinityStore::new()),
+                }
+            } else {
+                None
+            };
+
         Ok(Router {
             worker_registry: ctx.worker_registry.clone(),
             policy_registry: ctx.policy_registry.clone(),
@@ -181,6 +243,10 @@ impl Router {
             circuit_breaker_config: core_cb_config,
             _worker_loads: worker_loads,
             _load_monitor_handle: load_monitor_handle,
+            resource_affinity_store,
+            resource_affinity_ttl: Duration::from_secs(
+                ctx.router_config.resource_affinity.ttl_secs,
+            ),
         })
     }
 
@@ -189,10 +255,23 @@ impl Router {
         self.worker_registry.get_all_urls()
     }
 
+    fn workers_for_model(&self, model_id: &str) -> Vec<Arc<dyn Worker>> {
+        let workers = self.worker_registry.get_by_model_fast(model_id);
+        if !workers.is_empty() {
+            return workers;
+        }
+        let all = self.worker_registry.get_all();
+        if all.iter().all(|worker| worker.model_id() == "unknown") {
+            all
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Get worker URLs for a specific model
     pub fn get_worker_urls_for_model(&self, model_id: Option<&str>) -> Vec<String> {
         let workers = match model_id {
-            Some(model) => self.worker_registry.get_by_model_fast(model),
+            Some(model) => self.workers_for_model(model),
             None => self.worker_registry.get_all(),
         };
         workers.iter().map(|w| w.url().to_string()).collect()
@@ -349,7 +428,7 @@ impl Router {
     #[allow(dead_code)]
     fn select_first_worker_for_model(&self, model_id: Option<&str>) -> Result<String, String> {
         let workers = match model_id {
-            Some(model) => self.worker_registry.get_by_model_fast(model),
+            Some(model) => self.workers_for_model(model),
             None => self.worker_registry.get_all(),
         };
         if workers.is_empty() {
@@ -511,7 +590,7 @@ impl Router {
     ) -> Option<Arc<dyn Worker>> {
         // Get workers for the specified model (O(1) lookup if model_id is provided)
         let workers = match model_id {
-            Some(model) => self.worker_registry.get_by_model_fast(model),
+            Some(model) => self.workers_for_model(model),
             None => self.worker_registry.get_all(),
         };
 
@@ -1005,6 +1084,16 @@ impl Router {
     }
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
+        self.add_worker_with_model_id(worker_url, None).await
+    }
+
+    /// Register a dynamically discovered worker, optionally associating it with
+    /// a model identity learned by the discovery provider.
+    pub async fn add_worker_with_model_id(
+        &self,
+        worker_url: &str,
+        model_id: Option<&str>,
+    ) -> Result<String, String> {
         let start_time = std::time::Instant::now();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(self.worker_startup_timeout_secs))
@@ -1047,12 +1136,17 @@ impl Router {
                                 info!("Added worker: {}", dp_url);
                                 // TODO: In IGW mode, fetch model_id from worker's /get_model_info endpoint
                                 let (base_url, dp_rank) = dp_utils::parse_worker_url(dp_url);
+                                let mut labels = std::collections::HashMap::new();
+                                if let Some(model_id) = model_id {
+                                    labels.insert("model_id".to_string(), model_id.to_string());
+                                }
                                 let new_worker = DPAwareWorker::new(
                                     base_url,
                                     dp_rank.unwrap_or(0),
                                     self.intra_node_data_parallel_size,
                                     WorkerType::Regular,
                                 )
+                                .with_labels(labels)
                                 .with_circuit_breaker_config(self.circuit_breaker_config.clone());
 
                                 let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
@@ -1086,8 +1180,13 @@ impl Router {
                             info!("Added worker: {}", worker_url);
 
                             // TODO: In IGW mode, fetch model_id from worker's /get_model_info endpoint
+                            let mut labels = std::collections::HashMap::new();
+                            if let Some(model_id) = model_id {
+                                labels.insert("model_id".to_string(), model_id.to_string());
+                            }
                             let new_worker =
                                 BasicWorker::new(worker_url.to_string(), WorkerType::Regular)
+                                    .with_labels(labels)
                                     .with_circuit_breaker_config(
                                         self.circuit_breaker_config.clone(),
                                     );
@@ -1386,6 +1485,15 @@ use async_trait::async_trait;
 impl WorkerManagement for Router {
     async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         Router::add_worker(self, worker_url).await
+    }
+
+    async fn add_worker_with_model(
+        &self,
+        worker_url: &str,
+        model_id: &str,
+    ) -> Result<String, String> {
+        self.add_worker_with_model_id(worker_url, Some(model_id))
+            .await
     }
 
     fn remove_worker(&self, worker_url: &str) {
@@ -1771,12 +1879,332 @@ impl RouterTrait for Router {
                 .into_response(),
         }
     }
+
+    async fn route_raw(&self, request: Request<Body>) -> Response {
+        let (parts, body) = request.into_parts();
+        let method = parts.method;
+        let path_and_query = parts
+            .uri
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or(parts.uri.path())
+            .to_string();
+        let mut headers = parts.headers;
+        let affinity_scope = affinity_scope(&headers);
+        let affinity_resource_id = video_resource_id(parts.uri.path()).map(ToOwned::to_owned);
+        let affinity_owner = if let (Some(store), Some(resource_id)) = (
+            self.resource_affinity_store.as_ref(),
+            affinity_resource_id.as_deref(),
+        ) {
+            match store.get(&affinity_scope, resource_id).await {
+                Ok(Some(owner)) => Some(owner),
+                Ok(None) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        format!("No worker ownership record for resource '{resource_id}'"),
+                    )
+                        .into_response()
+                }
+                Err(error) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("Resource ownership lookup failed: {error}"),
+                    )
+                        .into_response()
+                }
+            }
+        } else {
+            None
+        };
+        let header_model = headers
+            .get("x-vllm-model")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        headers.remove("x-vllm-model");
+
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut incoming = body.into_data_stream();
+        let mut prefix = BytesMut::new();
+        let mut model_id = header_model;
+
+        // Routing metadata must be known before selecting an upstream. For JSON
+        // and multipart requests, inspect only a bounded prefix. Large uploads
+        // should provide X-VLLM-Model or place the model form field first.
+        if model_id.is_none()
+            && (content_type.starts_with("application/json")
+                || content_type.starts_with("multipart/form-data"))
+        {
+            while let Some(chunk) = incoming.next().await {
+                match chunk {
+                    Ok(chunk) => prefix.extend_from_slice(&chunk),
+                    Err(error) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            format!("Failed to read request body: {error}"),
+                        )
+                            .into_response();
+                    }
+                }
+                model_id = if content_type.starts_with("multipart/form-data") {
+                    multipart_model(&prefix)
+                } else {
+                    json_model(&prefix)
+                };
+                if model_id.is_some() {
+                    break;
+                }
+                if prefix.len() > RAW_ROUTING_PREFIX_LIMIT {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "Model routing metadata was not found in the first 1 MiB; provide X-VLLM-Model or place the model field before file parts",
+                    )
+                        .into_response();
+                }
+            }
+        }
+
+        let workers = match affinity_owner.as_deref() {
+            Some(owner) => self.worker_registry.get_by_url(owner).into_iter().collect(),
+            None => match model_id.as_deref() {
+                Some(model) => self.workers_for_model(model),
+                None => self.worker_registry.get_all(),
+            },
+        };
+        let available: Vec<Arc<dyn Worker>> = workers
+            .into_iter()
+            .filter(|worker| worker.is_available())
+            .collect();
+        if available.is_empty() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                match model_id {
+                    Some(model) => format!("No available workers for model '{model}'"),
+                    None => "No available workers".to_string(),
+                },
+            )
+                .into_response();
+        }
+
+        let policy = model_id
+            .as_deref()
+            .map(|model| self.policy_registry.get_policy_or_default(model))
+            .unwrap_or_else(|| self.policy_registry.get_default_policy());
+        let request_headers = Self::headers_to_request_headers(Some(&headers));
+        let worker_index =
+            match policy.select_worker_with_headers(&available, None, request_headers.as_ref()) {
+                Some(index) => index,
+                None => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "Failed to select a worker")
+                        .into_response()
+                }
+            };
+        let worker = available[worker_index].clone();
+        worker.increment_load();
+        RouterMetrics::set_running_requests(worker.url(), worker.load());
+
+        let url = worker.endpoint_url(&path_and_query);
+        for name in [
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailers",
+            "transfer-encoding",
+            "upgrade",
+            "host",
+        ] {
+            headers.remove(name);
+        }
+
+        let prefix = prefix.freeze();
+        let request_stream =
+            stream::once(async move { Ok::<Bytes, axum::Error>(prefix) }).chain(incoming);
+        let request_body = reqwest::Body::wrap_stream(request_stream);
+        let mut builder = self
+            .client
+            .request(method.clone(), &url)
+            .headers(headers.clone())
+            .body(request_body);
+        if let Some(ref key) = self.api_key {
+            builder = builder.header("Authorization", format!("Bearer {key}"));
+        }
+
+        let upstream = match otel_http::send_client_request(
+            builder,
+            Some(&headers),
+            ClientRequestOptions {
+                method: method.as_str(),
+                url: &url,
+                route: Some(parts.uri.path()),
+                request_phase: Some("inference"),
+            },
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                worker.decrement_load();
+                RouterMetrics::set_running_requests(worker.url(), worker.load());
+                worker.record_outcome(false);
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Upstream request failed: {error}"),
+                )
+                    .into_response();
+            }
+        };
+
+        let status =
+            StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        worker.record_outcome(status.is_success() || status.is_client_error());
+        let response_headers = header_utils::preserve_response_headers(upstream.headers());
+
+        let is_video_create = method == Method::POST && parts.uri.path() == "/v1/videos";
+        if is_video_create && self.resource_affinity_store.is_some() && status.is_success() {
+            let body = match upstream.bytes().await {
+                Ok(body) if body.len() <= RAW_ROUTING_PREFIX_LIMIT => body,
+                Ok(_) => {
+                    worker.decrement_load();
+                    RouterMetrics::set_running_requests(worker.url(), worker.load());
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "Video creation response exceeded the ownership parsing limit",
+                    )
+                        .into_response();
+                }
+                Err(error) => {
+                    worker.decrement_load();
+                    RouterMetrics::set_running_requests(worker.url(), worker.load());
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("Failed to read video creation response: {error}"),
+                    )
+                        .into_response();
+                }
+            };
+            let resource_id = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .map(ToOwned::to_owned)
+                });
+            let Some(resource_id) = resource_id else {
+                worker.decrement_load();
+                RouterMetrics::set_running_requests(worker.url(), worker.load());
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    "Video creation response did not contain a string 'id'",
+                )
+                    .into_response();
+            };
+            if let Err(error) = self
+                .resource_affinity_store
+                .as_ref()
+                .expect("checked above")
+                .put(
+                    &affinity_scope,
+                    &resource_id,
+                    worker.url(),
+                    self.resource_affinity_ttl,
+                )
+                .await
+            {
+                worker.decrement_load();
+                RouterMetrics::set_running_requests(worker.url(), worker.load());
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Failed to persist video ownership: {error}"),
+                )
+                    .into_response();
+            }
+            worker.decrement_load();
+            RouterMetrics::set_running_requests(worker.url(), worker.load());
+            let mut response = Response::new(Body::from(body));
+            *response.status_mut() = status;
+            *response.headers_mut() = response_headers;
+            return response;
+        }
+
+        if method == Method::DELETE && status.is_success() {
+            if let (Some(store), Some(resource_id)) = (
+                self.resource_affinity_store.as_ref(),
+                affinity_resource_id.as_deref(),
+            ) {
+                if let Err(error) = store.delete(&affinity_scope, resource_id).await {
+                    warn!(resource_id, "Failed to delete resource ownership: {error}");
+                }
+            }
+        }
+        let worker_url = worker.url().to_string();
+        let registry = Arc::clone(&self.worker_registry);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut stream = upstream.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        if tx.send(Ok(bytes)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(format!("Upstream response stream failed: {error}")));
+                        break;
+                    }
+                }
+            }
+            if let Some(worker) = registry.get_by_url(&worker_url) {
+                worker.decrement_load();
+                RouterMetrics::set_running_requests(&worker_url, worker.load());
+            }
+        });
+
+        let mut response = Response::new(Body::from_stream(UnboundedReceiverStream::new(rx)));
+        *response.status_mut() = status;
+        *response.headers_mut() = response_headers;
+        response
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn extracts_model_from_multipart_prefix_without_reading_file_body() {
+        let body = b"--boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nFLUX.2-dev\r\n--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"input.png\"\r\n\r\n";
+        assert_eq!(multipart_model(body).as_deref(), Some("FLUX.2-dev"));
+    }
+
+    #[test]
+    fn does_not_confuse_other_multipart_fields_with_model() {
+        let body = b"--boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmodel=not-a-model-field\r\n";
+        assert_eq!(multipart_model(body), None);
+    }
+
+    #[test]
+    fn extracts_model_from_json_body() {
+        assert_eq!(
+            json_model(br#"{"model":"FLUX.2-dev","prompt":"test"}"#).as_deref(),
+            Some("FLUX.2-dev")
+        );
+    }
+
+    #[test]
+    fn extracts_video_resource_ids_only_from_followup_paths() {
+        assert_eq!(video_resource_id("/v1/videos/job-1"), Some("job-1"));
+        assert_eq!(video_resource_id("/v1/videos/job-1/content"), Some("job-1"));
+        assert_eq!(video_resource_id("/v1/videos"), None);
+        assert_eq!(video_resource_id("/v1/videos/sync"), None);
+    }
 
     fn create_test_regular_router() -> Router {
         // Create registries
@@ -1804,6 +2232,8 @@ mod tests {
             circuit_breaker_config: CircuitBreakerConfig::default(),
             _worker_loads: Arc::new(rx),
             _load_monitor_handle: None,
+            resource_affinity_store: None,
+            resource_affinity_ttl: Duration::from_secs(86_400),
         }
     }
 
@@ -1876,6 +2306,8 @@ mod tests {
             circuit_breaker_config: CircuitBreakerConfig::default(),
             _worker_loads: Arc::new(rx),
             _load_monitor_handle: None,
+            resource_affinity_store: None,
+            resource_affinity_ttl: Duration::from_secs(86_400),
         }
     }
 

@@ -7,7 +7,7 @@ use vllm_router_rs::config::{
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, ServerConfig};
-use vllm_router_rs::service_discovery::ServiceDiscoveryConfig;
+use vllm_router_rs::service_discovery::{DiscoveryResource, ServiceDiscoveryConfig};
 
 // Helper function to parse prefill arguments from command line
 // Returns prefill_entries with (URL, optional_bootstrap_port)
@@ -107,7 +107,7 @@ struct CliArgs {
     worker_urls: Vec<String>,
 
     /// Load balancing policy to use
-    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "power_of_two", "consistent_hash", "rendezvous_hash"])]
+    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "power_of_two", "consistent_hash", "rendezvous_hash", "affinity"])]
     policy: String,
 
     /// Enable vLLM PD (Prefill-Decode) disaggregated mode with vLLM-specific two-stage processing
@@ -222,6 +222,22 @@ struct CliArgs {
     /// Kubernetes namespace to watch for pods
     #[arg(long)]
     service_discovery_namespace: Option<String>,
+
+    /// Kubernetes resource to discover (pod or endpoint-slice)
+    #[arg(long, default_value = "pod", value_parser = ["pod", "endpoint-slice"])]
+    service_discovery_resource: String,
+
+    /// EndpointSlice TCP port name. Omit to require exactly one usable port.
+    #[arg(long)]
+    service_discovery_port_name: Option<String>,
+
+    /// Resolve model identity from each worker's OpenAI-compatible /v1/models endpoint
+    #[arg(long, default_value_t = false)]
+    service_discovery_discover_models: bool,
+
+    /// Full EndpointSlice reconciliation interval in seconds
+    #[arg(long, default_value_t = 60)]
+    service_discovery_check_interval_secs: u64,
 
     /// Label selector for prefill server pods in PD mode
     #[arg(long, num_args = 0..)]
@@ -338,6 +354,18 @@ struct CliArgs {
     /// KV connector type for PD disaggregation (nixl or mooncake)
     #[arg(long, value_enum, default_value_t = KvConnector::Nixl)]
     kv_connector: KvConnector,
+
+    /// Preserve worker ownership for asynchronous OpenAI video resources
+    #[arg(long, default_value_t = false)]
+    enable_resource_affinity: bool,
+
+    /// Resource ownership lifetime in seconds
+    #[arg(long, default_value_t = 86400)]
+    resource_affinity_ttl_secs: u64,
+
+    /// Redis URL for resource ownership shared by multiple router replicas
+    #[arg(long)]
+    resource_affinity_redis_url: Option<String>,
 }
 
 impl CliArgs {
@@ -357,6 +385,7 @@ impl CliArgs {
     /// Convert policy string to PolicyConfig
     fn parse_policy(&self, policy_str: &str) -> PolicyConfig {
         match policy_str {
+            "affinity" => PolicyConfig::Affinity,
             "random" => PolicyConfig::Random,
             "round_robin" => PolicyConfig::RoundRobin,
             "cache_aware" => PolicyConfig::CacheAware {
@@ -557,6 +586,11 @@ impl CliArgs {
             enable_profiling: self.profile,
             profile_timeout_secs: 10, // Default profiling timeout
             kv_connector: self.kv_connector,
+            resource_affinity: vllm_router_rs::config::ResourceAffinityConfig {
+                enabled: self.enable_resource_affinity,
+                ttl_secs: self.resource_affinity_ttl_secs,
+                redis_url: self.resource_affinity_redis_url.clone(),
+            },
         })
     }
 
@@ -567,9 +601,23 @@ impl CliArgs {
             Some(ServiceDiscoveryConfig {
                 enabled: true,
                 selector: Self::parse_selector(&self.selector),
-                check_interval: std::time::Duration::from_secs(60),
+                check_interval: std::time::Duration::from_secs(
+                    self.service_discovery_check_interval_secs,
+                ),
                 port: self.service_discovery_port,
                 namespace: self.service_discovery_namespace.clone(),
+                resource: if self.service_discovery_resource == "endpoint-slice" {
+                    DiscoveryResource::EndpointSlice
+                } else {
+                    DiscoveryResource::Pod
+                },
+                endpoint_slice_port_name: self.service_discovery_port_name.clone(),
+                discover_models: self.service_discovery_discover_models,
+                selector_expression: if self.selector.is_empty() {
+                    None
+                } else {
+                    Some(self.selector.join(","))
+                },
                 // HTTP service discovery only supports the vLLM PD router.
                 pd_mode: self.vllm_pd_disaggregation,
                 prefill_selector: Self::parse_selector(&self.prefill_selector),

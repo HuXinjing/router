@@ -1,0 +1,115 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vllm-router
+  namespace: vllm-router-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vllm-router-endpointslice-reader
+  namespace: gpustack-system
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vllm-router-endpointslice-reader
+  namespace: gpustack-system
+subjects:
+  - kind: ServiceAccount
+    name: vllm-router
+    namespace: vllm-router-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vllm-router-endpointslice-reader
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multimodal-vllm-router
+  namespace: vllm-router-system
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: multimodal-vllm-router
+  template:
+    metadata:
+      labels:
+        app: multimodal-vllm-router
+    spec:
+      serviceAccountName: vllm-router
+      containers:
+        - name: router
+          image: vllm-router:0.1.15-neoway.1
+          args:
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8080"
+            - --policy
+            - affinity
+            - --service-discovery
+            - --service-discovery-resource
+            - endpoint-slice
+            - --service-discovery-namespace
+            - gpustack-system
+            - --selector
+            - runtime.gpustack.ai/workload
+            - --service-discovery-discover-models
+            - --service-discovery-check-interval-secs
+            - "5"
+            - --enable-resource-affinity
+            - --resource-affinity-redis-url
+            - redis://redis.vllm-router-system.svc.cluster.local:6379
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 29000
+          readinessProbe:
+            httpGet:
+              path: /readiness
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /liveness
+              port: http
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: multimodal-vllm-router
+  namespace: vllm-router-system
+spec:
+  selector:
+    app: multimodal-vllm-router
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: multimodal-vllm-router
+  namespace: vllm-router-system
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: multimodal-vllm-router

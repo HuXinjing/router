@@ -518,6 +518,12 @@ impl DPAwareWorker {
         self.base_worker = self.base_worker.with_health_config(config);
         self
     }
+
+    /// Attach discovery-provided metadata labels to this worker.
+    pub fn with_labels(mut self, labels: std::collections::HashMap<String, String>) -> Self {
+        self.base_worker = self.base_worker.with_labels(labels);
+        self
+    }
 }
 
 #[async_trait]

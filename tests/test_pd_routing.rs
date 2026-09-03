@@ -110,6 +110,7 @@ mod test_pd_routing {
                 api_key: None,
                 api_key_validation_urls: vec![],
                 discovery: None,
+                resource_affinity: Default::default(),
                 metrics: None,
                 log_dir: None,
                 log_level: None,

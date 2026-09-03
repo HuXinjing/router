@@ -14,6 +14,7 @@ pub mod protocols;
 pub mod routers;
 pub mod server;
 pub mod service_discovery;
+pub mod state;
 pub mod tokenizer;
 pub mod tree;
 use crate::metrics::PrometheusConfig;
@@ -237,6 +238,7 @@ impl Router {
                     });
                 }
             },
+            resource_affinity: config::ResourceAffinityConfig::default(),
         })
     }
 }
@@ -458,6 +460,10 @@ impl Router {
                 check_interval: std::time::Duration::from_secs(60),
                 port: self.service_discovery_port,
                 namespace: self.service_discovery_namespace.clone(),
+                resource: service_discovery::DiscoveryResource::Pod,
+                endpoint_slice_port_name: None,
+                discover_models: false,
+                selector_expression: None,
                 // HTTP service discovery only supports the vLLM PD router.
                 pd_mode: self.vllm_pd_disaggregation,
                 prefill_selector: self.prefill_selector.clone(),

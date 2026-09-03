@@ -38,6 +38,7 @@ impl TestContext {
             worker_startup_timeout_secs: 1,
             worker_startup_check_interval_secs: 1,
             discovery: None,
+            resource_affinity: Default::default(),
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
@@ -244,7 +245,7 @@ mod health_tests {
     #[tokio::test]
     async fn test_health_generate_endpoint() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
-            port: 18005,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,
@@ -1373,6 +1374,7 @@ mod error_tests {
             api_key: None,
             api_key_validation_urls: vec![],
             discovery: None,
+            resource_affinity: Default::default(),
             metrics: None,
             log_dir: None,
             log_level: None,
@@ -1732,6 +1734,7 @@ mod pd_mode_tests {
             worker_startup_timeout_secs: 1,
             worker_startup_check_interval_secs: 1,
             discovery: None,
+            resource_affinity: Default::default(),
             metrics: None,
             log_dir: None,
             intra_node_data_parallel_size: 1,
@@ -1897,6 +1900,7 @@ mod request_id_tests {
             worker_startup_timeout_secs: 1,
             worker_startup_check_interval_secs: 1,
             discovery: None,
+            resource_affinity: Default::default(),
             metrics: None,
             intra_node_data_parallel_size: 1,
             api_key: None,
