@@ -1,6 +1,6 @@
 # Generic Kubernetes and stateful-workflow routing for vLLM Router
 
-Status: architecture proposal / upstream RFC candidate  
+Status: architecture proposal / upstream RFC candidate
 Validated against: `vllm-project/router` main at `1d10e71` and the read-only state of `192.168.30.100` on 2026-09-03
 
 ## Executive decision
