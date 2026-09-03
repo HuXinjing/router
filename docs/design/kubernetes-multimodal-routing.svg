@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760">
+  <style>
+    text { font-family: 'Helvetica Neue', Helvetica, Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif; fill: #111827; }
+    .title { font-size: 24px; font-weight: 600; }
+    .subtitle { font-size: 13px; fill: #6b7280; }
+    .lane { fill-opacity: .45; stroke-width: 1.2; stroke-dasharray: 6 4; rx: 10; }
+    .lane-title { font-size: 12px; font-weight: 600; letter-spacing: .08em; }
+    .card { fill: #fff; stroke: #d1d5db; stroke-width: 1.5; rx: 8; }
+    .card-title { font-size: 15px; font-weight: 600; }
+    .card-sub { font-size: 12px; fill: #6b7280; }
+    .edge { fill: none; stroke-width: 2; }
+    .edge-label { font-size: 11px; fill: #4b5563; }
+  </style>
+  <defs>
+    <marker id="blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#2563eb"/></marker>
+    <marker id="green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#16a34a"/></marker>
+    <marker id="purple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#9333ea"/></marker>
+  </defs>
+  <rect width="1200" height="760" fill="#fff"/>
+  <text x="40" y="42" class="title">vLLM Router: Generic Kubernetes Multimodal Architecture</text>
+  <text x="40" y="66" class="subtitle">EndpointSlice discovery · model introspection · streaming proxy · asynchronous resource affinity</text>
+
+  <rect x="30" y="92" width="1140" height="110" class="lane" fill="#eff6ff" stroke="#93c5fd" data-graph-role="container" data-container-id="edge"/>
+  <text x="48" y="115" class="lane-title" fill="#2563eb">EDGE</text>
+  <rect x="75" y="130" width="190" height="50" class="card"/>
+  <text x="170" y="151" text-anchor="middle" class="card-title">OpenAI-compatible clients</text>
+  <text x="170" y="168" text-anchor="middle" class="card-sub">chat · images · videos</text>
+  <rect x="410" y="124" width="300" height="62" class="card" fill="#eff6ff" stroke="#93c5fd"/>
+  <text x="560" y="148" text-anchor="middle" class="card-title">Edge Gateway / Gateway API</text>
+  <text x="560" y="168" text-anchor="middle" class="card-sub">TLS · auth · quota · upload limits · model header</text>
+  <path d="M265 155 H410" class="edge" stroke="#2563eb" marker-end="url(#blue)"/>
+
+  <rect x="30" y="222" width="1140" height="230" class="lane" fill="#faf5ff" stroke="#c4b5fd" data-graph-role="container" data-container-id="routing"/>
+  <text x="48" y="245" class="lane-title" fill="#7e22ce">ROUTING PLANE · 2+ REPLICAS</text>
+  <rect x="355" y="270" width="410" height="142" class="card" fill="#faf5ff" stroke="#c4b5fd"/>
+  <text x="560" y="297" text-anchor="middle" class="card-title">vLLM Router</text>
+  <text x="560" y="322" text-anchor="middle" class="card-sub">model registry + per-model policy</text>
+  <text x="560" y="343" text-anchor="middle" class="card-sub">byte-preserving streaming proxy</text>
+  <text x="560" y="364" text-anchor="middle" class="card-sub">in-flight accounting + drain lifecycle</text>
+  <text x="560" y="385" text-anchor="middle" class="card-sub">video resource ownership resolver</text>
+  <rect x="845" y="286" width="230" height="102" class="card" fill="#fef2f2" stroke="#fca5a5"/>
+  <text x="960" y="313" text-anchor="middle" class="card-title">Redis affinity store</text>
+  <text x="960" y="336" text-anchor="middle" class="card-sub">tenant + video_id → worker</text>
+  <text x="960" y="357" text-anchor="middle" class="card-sub">TTL · HA · fail closed</text>
+  <path d="M560 186 V270" class="edge" stroke="#2563eb" marker-end="url(#blue)"/>
+  <path d="M765 337 H845" class="edge" stroke="#9333ea" marker-end="url(#purple)"/>
+  <path d="M845 361 H765" class="edge" stroke="#9333ea" marker-end="url(#purple)"/>
+  <text x="786" y="327" class="edge-label">bind</text>
+  <text x="783" y="379" class="edge-label">lookup</text>
+
+  <rect x="30" y="472" width="1140" height="105" class="lane" fill="#f0fdfa" stroke="#5eead4" data-graph-role="container" data-container-id="control"/>
+  <text x="48" y="495" class="lane-title" fill="#0f766e">KUBERNETES CONTROL PLANE</text>
+  <rect x="120" y="512" width="260" height="46" class="card" fill="#f0fdfa" stroke="#5eead4"/>
+  <text x="250" y="532" text-anchor="middle" class="card-title">EndpointSlice watch</text>
+  <text x="250" y="549" text-anchor="middle" class="card-sub">address · port · ready · terminating</text>
+  <rect x="460" y="512" width="280" height="46" class="card" fill="#f0fdfa" stroke="#5eead4"/>
+  <text x="600" y="532" text-anchor="middle" class="card-title">Discovery reconciler</text>
+  <text x="600" y="549" text-anchor="middle" class="card-sub">snapshot diff · add · drain · remove</text>
+  <rect x="820" y="512" width="260" height="46" class="card" fill="#f0fdfa" stroke="#5eead4"/>
+  <text x="950" y="532" text-anchor="middle" class="card-title">GET /v1/models</text>
+  <text x="950" y="549" text-anchor="middle" class="card-sub">generic backend model identity</text>
+  <path d="M380 535 H460" class="edge" stroke="#16a34a" marker-end="url(#green)"/>
+  <path d="M600 512 V412" class="edge" stroke="#16a34a" marker-end="url(#green)"/>
+  <path d="M820 535 H740" class="edge" stroke="#16a34a" marker-end="url(#green)"/>
+
+  <rect x="30" y="597" width="1140" height="110" class="lane" fill="#fff7ed" stroke="#fdba74" data-graph-role="container" data-container-id="data"/>
+  <text x="48" y="620" class="lane-title" fill="#c2410c">INFERENCE DATA PLANE · GPUSTACK OR ANY K8S SERVICE</text>
+  <rect x="100" y="640" width="260" height="46" class="card" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="230" y="660" text-anchor="middle" class="card-title">Qwen workers</text>
+  <text x="230" y="677" text-anchor="middle" class="card-sub">affinity → load-aware fallback</text>
+  <rect x="470" y="640" width="260" height="46" class="card" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="600" y="660" text-anchor="middle" class="card-title">FLUX workers</text>
+  <text x="600" y="677" text-anchor="middle" class="card-sub">multipart · power of two</text>
+  <rect x="840" y="640" width="260" height="46" class="card" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="970" y="660" text-anchor="middle" class="card-title">MiniMax-H3 workers</text>
+  <text x="970" y="677" text-anchor="middle" class="card-sub">create + owned follow-ups</text>
+  <path d="M445 412 H410 V620 H230 V640" class="edge" stroke="#2563eb" marker-end="url(#blue)"/>
+  <path d="M560 412 H780 V620 H600 V640" class="edge" stroke="#2563eb" marker-end="url(#blue)"/>
+  <path d="M675 412 H1120 V620 H970 V640" class="edge" stroke="#9333ea" marker-end="url(#purple)"/>
+
+  <line x1="48" y1="732" x2="78" y2="732" stroke="#2563eb" stroke-width="2" marker-end="url(#blue)"/>
+  <text x="87" y="736" class="edge-label">request / response</text>
+  <line x1="225" y1="732" x2="255" y2="732" stroke="#16a34a" stroke-width="2" marker-end="url(#green)"/>
+  <text x="264" y="736" class="edge-label">discovery / metadata</text>
+  <line x1="420" y1="732" x2="450" y2="732" stroke="#9333ea" stroke-width="2" marker-end="url(#purple)"/>
+  <text x="459" y="736" class="edge-label">asynchronous ownership</text>
+</svg>
