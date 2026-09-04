@@ -189,6 +189,12 @@ pub struct Router {
     model_queue_timeout: Duration,
 }
 
+struct TypedRequestExecution {
+    is_stream: bool,
+    load_incremented: bool,
+    model_permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
 impl Router {
     /// Create a new router with injected policy and client
     #[allow(clippy::too_many_arguments)]
@@ -751,6 +757,10 @@ impl Router {
         let start = Instant::now();
         let is_stream = typed_req.is_stream();
         let text = typed_req.extract_text_for_routing();
+        let model_permit = match self.acquire_model_permit(model_id).await {
+            Ok(permit) => permit.map(Arc::new),
+            Err(response) => return response,
+        };
 
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
@@ -796,8 +806,11 @@ impl Router {
                         typed_req,
                         route,
                         worker.url(),
-                        is_stream,
-                        load_incremented,
+                        TypedRequestExecution {
+                            is_stream,
+                            load_incremented,
+                            model_permit: model_permit.clone(),
+                        },
                     )
                     .await;
 
@@ -974,9 +987,13 @@ impl Router {
         typed_req: &T,
         route: &str,
         worker_url: &str,
-        is_stream: bool,
-        load_incremented: bool, // Whether load was incremented for this request
+        execution: TypedRequestExecution,
     ) -> Response {
+        let TypedRequestExecution {
+            is_stream,
+            load_incremented,
+            model_permit,
+        } = execution;
         let (mut request_builder, extracted_dp_rank, request_url) =
             if self.intra_node_data_parallel_size > 1 {
                 let (worker_url_prefix, dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
@@ -1128,6 +1145,7 @@ impl Router {
 
             // Spawn task to forward stream and detect completion
             tokio::spawn(async move {
+                let _model_permit = model_permit;
                 let mut stream = stream;
                 let mut decremented = false;
                 while let Some(chunk) = stream.next().await {
@@ -1182,6 +1200,7 @@ impl Router {
 
             // Spawn task to forward stream
             tokio::spawn(async move {
+                let _model_permit = model_permit;
                 let mut stream = stream;
                 while let Some(chunk) = stream.next().await {
                     match chunk {
