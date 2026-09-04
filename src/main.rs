@@ -376,7 +376,7 @@ struct CliArgs {
     model_concurrency_limits: Vec<String>,
 
     /// Maximum seconds a request waits for its model concurrency permit
-    #[arg(long, default_value_t = 60)]
+    #[arg(long = "model-concurrency-queue-timeout-secs", default_value_t = 60)]
     model_queue_timeout_secs: u64,
 }
 
