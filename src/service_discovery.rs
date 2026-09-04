@@ -3,8 +3,8 @@ use crate::routers::RouterTrait;
 use futures::{StreamExt, TryStreamExt};
 use k8s_openapi::api::{core::v1::Pod, discovery::v1::EndpointSlice};
 use kube::{
-    api::{Api, ListParams},
-    runtime::watcher::{watcher, Config},
+    api::Api,
+    runtime::watcher::{watcher, Config, Event},
     runtime::WatchStreamExt,
     Client,
 };
@@ -496,7 +496,9 @@ fn start_endpoint_slice_discovery(
             }
         };
         let mut managed_urls = HashSet::<String>::new();
-        let interval = std::cmp::max(config.check_interval, Duration::from_secs(1));
+        let mut current = HashMap::<String, EndpointSlice>::new();
+        let mut initializing = false;
+        let mut initial = HashMap::<String, EndpointSlice>::new();
 
         info!(
             namespace = config.namespace.as_deref().unwrap_or("<all>"),
@@ -504,86 +506,144 @@ fn start_endpoint_slice_discovery(
             "Starting EndpointSlice service discovery"
         );
 
+        let mut watcher_config = Config::default();
+        if let Some(selector) = config.selector_expression.as_deref() {
+            watcher_config = watcher_config.labels(selector);
+        }
+        let mut events = watcher(slices, watcher_config).default_backoff().boxed();
+        let mut retry_interval =
+            time::interval(std::cmp::max(config.check_interval, Duration::from_secs(1)));
+        retry_interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        retry_interval.tick().await;
+
         loop {
-            let mut params = ListParams::default();
-            if let Some(selector) = config.selector_expression.as_deref() {
-                params = params.labels(selector);
-            }
-
-            match slices.list(&params).await {
-                Ok(list) => {
-                    let mut desired = HashMap::<String, Option<String>>::new();
-                    for slice in list.items {
-                        match targets_from_endpoint_slice(
-                            &slice,
-                            config.endpoint_slice_port_name.as_deref(),
-                        ) {
-                            Ok(targets) => {
-                                for target in targets {
-                                    if managed_urls.contains(&target.url) {
-                                        desired.insert(target.url, None);
-                                        continue;
-                                    }
-                                    let model_id = if config.discover_models {
-                                        match discover_model_id(&model_client, &target.url).await {
-                                            Ok(model) => Some(model),
-                                            Err(error) => {
-                                                warn!(
-                                                    worker_url = target.url,
-                                                    source_id = target.source_id,
-                                                    "Skipping endpoint whose model identity could not be discovered: {error}"
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    desired.insert(target.url, model_id);
-                                }
-                            }
-                            Err(error) => warn!(
-                                endpoint_slice =
-                                    slice.metadata.name.as_deref().unwrap_or("<unknown>"),
-                                "Skipping EndpointSlice: {error}"
-                            ),
-                        }
+            let should_reconcile = tokio::select! {
+                _ = retry_interval.tick() => !initializing,
+                event = events.next() => match event {
+                    Some(Ok(Event::Init)) => {
+                        initializing = true;
+                        initial.clear();
+                        false
                     }
-
-                    for (url, model_id) in &desired {
-                        if managed_urls.contains(url) {
-                            continue;
-                        }
-                        let result = match model_id {
-                            Some(model_id) => router.add_worker_with_model(url, model_id).await,
-                            None => router.add_worker(url).await,
-                        };
-                        match result {
-                            Ok(_) => {
-                                managed_urls.insert(url.clone());
-                                info!(worker_url = url, model_id, "Discovered worker added");
-                            }
-                            Err(error) => {
-                                warn!(worker_url = url, "Failed to add discovered worker: {error}")
-                            }
-                        }
+                    Some(Ok(Event::InitApply(slice))) => {
+                        initial.insert(endpoint_slice_key(&slice), slice);
+                        false
                     }
-
-                    let stale: Vec<String> = managed_urls
-                        .difference(&desired.keys().cloned().collect())
-                        .cloned()
-                        .collect();
-                    for url in stale {
-                        router.remove_worker(&url);
-                        managed_urls.remove(&url);
-                        info!(worker_url = url, "Discovered worker removed");
+                    Some(Ok(Event::InitDone)) => {
+                        current = std::mem::take(&mut initial);
+                        initializing = false;
+                        true
                     }
+                    Some(Ok(Event::Apply(slice))) => {
+                        current.insert(endpoint_slice_key(&slice), slice);
+                        !initializing
+                    }
+                    Some(Ok(Event::Delete(slice))) => {
+                        current.remove(&endpoint_slice_key(&slice));
+                        !initializing
+                    }
+                    Some(Err(error)) => {
+                        warn!("EndpointSlice watcher error: {error}");
+                        false
+                    }
+                    None => break,
                 }
-                Err(error) => error!("EndpointSlice reconciliation failed: {error}"),
+            };
+            if should_reconcile {
+                reconcile_endpoint_slices(
+                    current.values(),
+                    &config,
+                    &model_client,
+                    &router,
+                    &mut managed_urls,
+                )
+                .await;
             }
-            time::sleep(interval).await;
         }
     })
+}
+
+fn endpoint_slice_key(slice: &EndpointSlice) -> String {
+    format!(
+        "{}/{}",
+        slice.metadata.namespace.as_deref().unwrap_or("default"),
+        slice
+            .metadata
+            .uid
+            .as_deref()
+            .or(slice.metadata.name.as_deref())
+            .unwrap_or("unknown")
+    )
+}
+
+async fn reconcile_endpoint_slices<'a>(
+    slices: impl Iterator<Item = &'a EndpointSlice>,
+    config: &ServiceDiscoveryConfig,
+    model_client: &reqwest::Client,
+    router: &Arc<dyn RouterTrait>,
+    managed_urls: &mut HashSet<String>,
+) {
+    let mut desired = HashMap::<String, String>::new();
+    for slice in slices {
+        match targets_from_endpoint_slice(slice, config.endpoint_slice_port_name.as_deref()) {
+            Ok(targets) => {
+                for target in targets {
+                    desired.insert(target.url, target.source_id);
+                }
+            }
+            Err(error) => warn!(
+                endpoint_slice = slice.metadata.name.as_deref().unwrap_or("<unknown>"),
+                "Skipping EndpointSlice: {error}"
+            ),
+        }
+    }
+
+    let candidates = desired
+        .iter()
+        .filter(|(url, _)| !managed_urls.contains(*url))
+        .map(|(url, source_id)| (url.clone(), source_id.clone()))
+        .collect::<Vec<_>>();
+    let mut resolved = futures::stream::iter(candidates)
+        .map(|(url, source_id)| async move {
+            let model = if config.discover_models {
+                discover_model_id(model_client, &url).await.map(Some)
+            } else {
+                Ok(None)
+            };
+            (url, source_id, model)
+        })
+        .buffer_unordered(8);
+    while let Some((url, source_id, model)) = resolved.next().await {
+        let model_id = match model {
+            Ok(model_id) => model_id,
+            Err(error) => {
+                warn!(worker_url = url, source_id, "Skipping endpoint: {error}");
+                continue;
+            }
+        };
+        let result = match model_id.as_deref() {
+            Some(model_id) => router.add_worker_with_model(&url, model_id).await,
+            None => router.add_worker(&url).await,
+        };
+        match result {
+            Ok(_) => {
+                managed_urls.insert(url.clone());
+                info!(worker_url = url, model_id, "Discovered worker added");
+            }
+            Err(error) => warn!(worker_url = url, "Failed to add discovered worker: {error}"),
+        }
+    }
+
+    let desired_urls = desired.keys().cloned().collect::<HashSet<_>>();
+    let stale = managed_urls
+        .difference(&desired_urls)
+        .cloned()
+        .collect::<Vec<_>>();
+    for url in stale {
+        router.remove_worker(&url);
+        managed_urls.remove(&url);
+        info!(worker_url = url, "Discovered worker removed");
+    }
 }
 
 async fn handle_pod_event(
