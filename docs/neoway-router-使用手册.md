@@ -1,23 +1,23 @@
 # Neoway vLLM Router 使用手册
 
-适用版本：`vllm-router:0.1.15-neoway.3`
+适用版本：`vllm-router:0.1.15-neoway.4`
 
 ## 1. 文件和镜像
 
 镜像归档：
 
 ```text
-/data/ai-infra/images/vllm-router/neoway/vllm-router-0.1.15-neoway.3.tar.gz
+/data/ai-infra/images/vllm-router/neoway/vllm-router-0.1.15-neoway.4.tar.gz
 ```
 
 校验与导入：
 
 ```bash
 cd /data/ai-infra/images/vllm-router/neoway
-sha256sum vllm-router-0.1.15-neoway.3.tar.gz
-gzip -t vllm-router-0.1.15-neoway.3.tar.gz
-gzip -dc vllm-router-0.1.15-neoway.3.tar.gz | docker load
-docker run --rm vllm-router:0.1.15-neoway.3 vllm-router --version
+sha256sum vllm-router-0.1.15-neoway.4.tar.gz
+gzip -t vllm-router-0.1.15-neoway.4.tar.gz
+gzip -dc vllm-router-0.1.15-neoway.4.tar.gz | docker load
+docker run --rm vllm-router:0.1.15-neoway.4 vllm-router --version
 ```
 
 归档 SHA-256 请以同目录交付的 `SHA256SUMS` 为准。
@@ -29,7 +29,7 @@ docker run --rm vllm-router:0.1.15-neoway.3 vllm-router --version
 - 从 Kubernetes `EndpointSlice` 读取每个后端自己的 IP、端口和 Ready 状态；
 - 支持 GPUStack `hostNetwork + 动态端口`，同一节点 IP 可注册多个 Worker；
 - 通过 Worker 的 `/v1/models` 自动识别模型并建立模型到 Worker 集合的映射；
-- JSON 和 `multipart/form-data` 请求的模型路由；
+- JSON、`multipart/form-data` 和 `application/x-www-form-urlencoded` 请求的模型路由；
 - 图片上传和后端响应流式转发；
 - `affinity` 策略：有会话标识时使用 Rendezvous Hash，无会话标识时使用 Power of Two；
 - H3 异步视频的 `video_id -> worker` 任务归属，支持内存或 Redis。
@@ -156,6 +156,9 @@ X-VLLM-Model: FLUX.2-dev
 ```
 
 ## 7. H3 视频任务
+
+Router 同时支持带文件的 `multipart/form-data` 和无文件表单的
+`application/x-www-form-urlencoded`。后者是 ComfyUI vLLM-Omni 在纯文本视频请求中可能使用的编码；Router 会先完整解析其 `model` 字段，再选择 Worker。
 
 同步任务在请求开始时选择 Worker，并在同一连接上完成：
 

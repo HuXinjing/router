@@ -92,6 +92,12 @@ fn multipart_model(prefix: &[u8], content_type: &str) -> Option<String> {
     None
 }
 
+fn form_urlencoded_model(body: &[u8]) -> Option<String> {
+    url::form_urlencoded::parse(body)
+        .find_map(|(name, value)| (name == "model").then(|| value.into_owned()))
+        .filter(|value| !value.is_empty())
+}
+
 fn json_string_end(input: &[u8], start: usize) -> Option<usize> {
     let mut escaped = false;
     for (offset, byte) in input.get(start + 1..)?.iter().enumerate() {
@@ -2115,12 +2121,16 @@ impl RouterTrait for Router {
         let mut model_id = header_model;
 
         // Routing metadata must be known before selecting an upstream. For JSON
-        // and multipart requests, inspect only a bounded prefix. Large uploads
-        // should provide X-VLLM-Model or place the model form field first.
+        // and multipart requests, inspect only a bounded prefix. URL-encoded
+        // forms are small and must be read to EOF so a partial field value is
+        // never mistaken for the complete model name. Large uploads should
+        // provide X-VLLM-Model or place the model form field first.
         if model_id.is_none()
             && (content_type.starts_with("application/json")
-                || content_type.starts_with("multipart/form-data"))
+                || content_type.starts_with("multipart/form-data")
+                || content_type.starts_with("application/x-www-form-urlencoded"))
         {
+            let is_urlencoded = content_type.starts_with("application/x-www-form-urlencoded");
             while let Some(chunk) = incoming.next().await {
                 match chunk {
                     Ok(chunk) => prefix.extend_from_slice(&chunk),
@@ -2132,7 +2142,9 @@ impl RouterTrait for Router {
                             .into_response();
                     }
                 }
-                model_id = if content_type.starts_with("multipart/form-data") {
+                model_id = if is_urlencoded {
+                    None
+                } else if content_type.starts_with("multipart/form-data") {
                     multipart_model(&prefix, &content_type)
                 } else {
                     json_model(&prefix)
@@ -2147,6 +2159,9 @@ impl RouterTrait for Router {
                     )
                         .into_response();
                 }
+            }
+            if is_urlencoded {
+                model_id = form_urlencoded_model(&prefix);
             }
         }
 
@@ -2381,6 +2396,27 @@ mod tests {
             multipart_model(body, "multipart/form-data; boundary=boundary"),
             None
         );
+    }
+
+    #[test]
+    fn extracts_model_from_urlencoded_form() {
+        assert_eq!(
+            form_urlencoded_model(b"prompt=hello+world&model=minimax-h3").as_deref(),
+            Some("minimax-h3")
+        );
+        assert_eq!(
+            form_urlencoded_model(b"model=FLUX.2-dev%2Fedit").as_deref(),
+            Some("FLUX.2-dev/edit")
+        );
+    }
+
+    #[test]
+    fn does_not_confuse_urlencoded_field_values_with_model() {
+        assert_eq!(
+            form_urlencoded_model(b"prompt=model%3Dminimax-h3&negative_prompt="),
+            None
+        );
+        assert_eq!(form_urlencoded_model(b"model="), None);
     }
 
     #[test]
