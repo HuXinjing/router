@@ -191,7 +191,7 @@ Store `(tenant_scope_hash, resource_id) -> immutable worker identity + endpoint 
 Reliability rules:
 
 - Creation retries require an idempotency key pinned to the originally selected worker. Never retry a non-idempotent create on another worker after an ambiguous timeout.
-- Redis operations use short timeouts and explicit fail-closed behavior for follow-ups; random fallback can leak metadata or return the wrong task.
+- Redis operations use short timeouts, readiness reporting, and explicit fail-closed behavior for follow-ups; random fallback can return the wrong task.
 - Multi-router deployments use Redis. Memory is development-only.
 - Router restart preserves ownership; worker-process loss does not. Durable task recovery still requires vLLM-Omni/model storage to make jobs portable or recoverable.
 - Cardinality-safe metrics label route templates and model, never raw `video_id`, session ID, prompt, or tenant.
@@ -201,6 +201,16 @@ This abstraction also serves OpenAI-style Batch/Responses resources and other as
 ## Deployment on the observed cluster
 
 Use one router Deployment with two replicas, a ClusterIP Service, and a PodDisruptionBudget. The current cluster is a single physical GPU node, so two router replicas improve process availability but not node availability. Redis should be external or separately failure-protected if workflow ownership must survive node loss.
+
+Heterogeneous workloads also need independent concurrency budgets. Keep a high
+process-wide ceiling as a final overload guard, then configure per-model limits
+for chat, embedding, image, and video backends. Per-model limits are local to a
+router replica; deployments that require a strict cluster-wide GPU admission
+limit should use a shared admission controller or backend scheduler.
+
+Worker-management HTTP endpoints are control-plane operations. They should be
+disabled by default on the inference listener and enabled only on a trusted
+listener when dynamic management is explicitly required.
 
 Minimum RBAC in `gpustack-system`:
 

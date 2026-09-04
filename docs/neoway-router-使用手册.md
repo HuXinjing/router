@@ -1,23 +1,23 @@
 # Neoway vLLM Router 使用手册
 
-适用版本：`vllm-router:0.1.15-neoway.2`
+适用版本：`vllm-router:0.1.15-neoway.3`
 
 ## 1. 文件和镜像
 
 镜像归档：
 
 ```text
-/data/ai-infra/images/vllm-router/neoway/vllm-router-0.1.15-neoway.2.tar.gz
+/data/ai-infra/images/vllm-router/neoway/vllm-router-0.1.15-neoway.3.tar.gz
 ```
 
 校验与导入：
 
 ```bash
 cd /data/ai-infra/images/vllm-router/neoway
-sha256sum vllm-router-0.1.15-neoway.2.tar.gz
-gzip -t vllm-router-0.1.15-neoway.2.tar.gz
-gzip -dc vllm-router-0.1.15-neoway.2.tar.gz | docker load
-docker run --rm vllm-router:0.1.15-neoway.2 vllm-router --version
+sha256sum vllm-router-0.1.15-neoway.3.tar.gz
+gzip -t vllm-router-0.1.15-neoway.3.tar.gz
+gzip -dc vllm-router-0.1.15-neoway.3.tar.gz | docker load
+docker run --rm vllm-router:0.1.15-neoway.3 vllm-router --version
 ```
 
 归档 SHA-256 请以同目录交付的 `SHA256SUMS` 为准。
@@ -91,7 +91,7 @@ curl http://127.0.0.1:8080/v1/models
 --selector runtime.gpustack.ai/workload
 ```
 
-它表示发现所有带该标签的 GPUStack EndpointSlice，不依赖实例名中的随机后缀。Router 周期性对账：
+它表示发现所有带该标签的 GPUStack EndpointSlice，不依赖实例名中的随机后缀。Router 使用 Kubernetes Watch 持续对账：
 
 - 只加入 Ready 且非 terminating 的端点；
 - 从 EndpointSlice 读取真实端口；
@@ -181,7 +181,23 @@ Router 会在创建成功后记录 `video_id -> worker`，查询、下载和删�
 
 任务映射同时按租户隔离，优先使用 `X-Tenant-ID`，否则使用 `Authorization` 的哈希作用域。调用方在创建和查询时必须保持相同租户标识或凭据。
 
-## 8. 内存与 Redis 模式
+## 8. 分模型并发隔离
+
+多模态任务的资源成本不同，应为每个模型单独设置并发额度：
+
+```text
+--model-concurrency-limit Qwen--Qwen3.8-27B-FP8=32
+--model-concurrency-limit Qodo-Embed-1-1.5B=32
+--model-concurrency-limit FLUX.2-dev=1
+--model-concurrency-limit minimax-h3=1
+--model-concurrency-queue-timeout-secs 60
+```
+
+额度按模型隔离，因此视频或图片任务不会占用对话模型的额度。限制值是每个 Router 副本的本地上限；部署多个 Router 副本时，应结合副本数和后端容量设置。全局并发限制仍用于保护 Router 进程本身。
+
+Worker 管理接口默认不在数据面注册。只有在受信网络中确实需要通过 HTTP 动态管理 Worker 时，才使用 `--enable-admin-api`；面向公网的入口不应开启该选项。
+
+## 9. 内存与 Redis 模式
 
 单 Router 可只启用内存存储：
 
@@ -201,7 +217,7 @@ Router 会在创建成功后记录 `video_id -> worker`，查询、下载和删�
 
 TTL 应大于视频任务最长运行时间和用户允许的下载保留时间。
 
-## 9. 常见故障
+## 10. 常见故障
 
 ### `/readiness` 不通过或没有 Worker
 
@@ -237,7 +253,7 @@ Redis 只能保存任务原来的 Worker 地址，不能迁移后端正在执行
 
 ## 10. 运维边界
 
-- 当前实现使用 EndpointSlice 周期性对账，默认/示例间隔为 5 秒；
+- 当前实现使用 EndpointSlice Watch，并在 Watch 重连时执行完整初始化对账；
 - 自动模型发现要求每个 Worker 的 `/v1/models` 返回一个明确模型；
 - 大型 multipart 请求应把 `model` 放在前 1 MiB，或使用 `X-VLLM-Model`；
 - 生产环境的多个 Router 副本必须使用 Redis 保存视频任务归属；

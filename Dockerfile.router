@@ -45,6 +45,12 @@ COPY README.md ./
 # Install Python dependencies if using Python launcher
 RUN pip install setuptools-rust wheel build requests
 
+RUN groupadd --gid 10001 vllm-router \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin vllm-router \
+    && chown -R 10001:10001 /app
+
+USER 10001:10001
+
 # Expose default router port
 EXPOSE 8080
 

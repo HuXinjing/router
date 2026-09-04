@@ -257,6 +257,24 @@ and stream both directions. For multipart uploads, put the `model` form field
 within the first 1 MiB (normally before file parts), or have a trusted gateway
 set `X-VLLM-Model`.
 
+Heterogeneous models can use independent concurrency budgets:
+
+```bash
+--model-concurrency-limit chat-model=32 \
+--model-concurrency-limit image-model=2 \
+--model-concurrency-limit video-model=1 \
+--model-concurrency-queue-timeout-secs 60
+```
+
+These limits are local to each router replica. Worker-management HTTP
+endpoints are disabled by default; expose them only when required with
+`--enable-admin-api` on a trusted listener.
+
+The OpenAI-compatible request schema accepts the current vLLM
+`reasoning_effort` values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+and `max`. Values are forwarded unchanged so the backend retains control of
+model-specific reasoning behavior.
+
 Asynchronous OpenAI video resource ownership can be enabled with:
 
 ```bash
