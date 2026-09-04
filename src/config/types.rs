@@ -83,6 +83,15 @@ pub struct RouterConfig {
     /// Stateful ownership for asynchronous resources such as video jobs.
     #[serde(default)]
     pub resource_affinity: ResourceAffinityConfig,
+    /// Expose worker-management endpoints on the public data-plane listener.
+    #[serde(default)]
+    pub enable_admin_api: bool,
+    /// Per-model in-flight request limits for heterogeneous workloads.
+    #[serde(default)]
+    pub model_concurrency_limits: HashMap<String, usize>,
+    /// Maximum time to wait for a per-model concurrency permit.
+    #[serde(default = "default_model_queue_timeout_secs")]
+    pub model_queue_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +121,10 @@ fn default_history_backend() -> HistoryBackend {
 
 fn default_intra_node_data_parallel_size() -> usize {
     1
+}
+
+fn default_model_queue_timeout_secs() -> u64 {
+    60
 }
 
 /// History backend configuration
@@ -508,6 +521,9 @@ impl Default for RouterConfig {
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
             resource_affinity: ResourceAffinityConfig::default(),
+            enable_admin_api: false,
+            model_concurrency_limits: HashMap::new(),
+            model_queue_timeout_secs: default_model_queue_timeout_secs(),
         }
     }
 }
@@ -1084,6 +1100,9 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
             resource_affinity: ResourceAffinityConfig::default(),
+            enable_admin_api: false,
+            model_concurrency_limits: HashMap::new(),
+            model_queue_timeout_secs: 60,
         };
 
         assert!(config.mode.is_pd_mode());
@@ -1151,6 +1170,9 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
             resource_affinity: ResourceAffinityConfig::default(),
+            enable_admin_api: false,
+            model_concurrency_limits: HashMap::new(),
+            model_queue_timeout_secs: 60,
         };
 
         assert!(!config.mode.is_pd_mode());
@@ -1215,6 +1237,9 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
             resource_affinity: ResourceAffinityConfig::default(),
+            enable_admin_api: false,
+            model_concurrency_limits: HashMap::new(),
+            model_queue_timeout_secs: 60,
         };
 
         assert!(config.has_service_discovery());

@@ -366,6 +366,18 @@ struct CliArgs {
     /// Redis URL for resource ownership shared by multiple router replicas
     #[arg(long)]
     resource_affinity_redis_url: Option<String>,
+
+    /// Expose worker-management APIs on the data-plane listener
+    #[arg(long, default_value_t = false)]
+    enable_admin_api: bool,
+
+    /// Per-model concurrency limit in MODEL=LIMIT form (repeatable)
+    #[arg(long = "model-concurrency-limit", value_name = "MODEL=LIMIT")]
+    model_concurrency_limits: Vec<String>,
+
+    /// Maximum seconds a request waits for its model concurrency permit
+    #[arg(long, default_value_t = 60)]
+    model_queue_timeout_secs: u64,
 }
 
 impl CliArgs {
@@ -380,6 +392,34 @@ impl CliArgs {
             }
         }
         map
+    }
+
+    fn parse_model_concurrency_limits(&self) -> Result<HashMap<String, usize>, ConfigError> {
+        let mut limits = HashMap::new();
+        for value in &self.model_concurrency_limits {
+            let (model, limit) =
+                value
+                    .split_once('=')
+                    .ok_or_else(|| ConfigError::ValidationFailed {
+                        reason: format!(
+                            "Invalid model concurrency limit '{value}'; expected MODEL=LIMIT"
+                        ),
+                    })?;
+            let limit = limit
+                .parse::<usize>()
+                .map_err(|_| ConfigError::ValidationFailed {
+                    reason: format!("Invalid concurrency limit in '{value}'"),
+                })?;
+            if model.trim().is_empty() || limit == 0 {
+                return Err(ConfigError::ValidationFailed {
+                    reason: format!(
+                        "Model concurrency limit must have a model and a positive limit: '{value}'"
+                    ),
+                });
+            }
+            limits.insert(model.trim().to_string(), limit);
+        }
+        Ok(limits)
     }
 
     /// Convert policy string to PolicyConfig
@@ -596,6 +636,9 @@ impl CliArgs {
                 ttl_secs: self.resource_affinity_ttl_secs,
                 redis_url: self.resource_affinity_redis_url.clone(),
             },
+            enable_admin_api: self.enable_admin_api,
+            model_concurrency_limits: self.parse_model_concurrency_limits()?,
+            model_queue_timeout_secs: self.model_queue_timeout_secs,
         })
     }
 

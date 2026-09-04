@@ -2,11 +2,17 @@
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
+
+const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[async_trait]
 pub trait ResourceAffinityStore: Send + Sync + std::fmt::Debug {
+    fn is_healthy(&self) -> bool;
     async fn get(&self, scope: &str, resource_id: &str) -> Result<Option<String>, String>;
     async fn put(
         &self,
@@ -35,6 +41,10 @@ impl MemoryResourceAffinityStore {
 
 #[async_trait]
 impl ResourceAffinityStore for MemoryResourceAffinityStore {
+    fn is_healthy(&self) -> bool {
+        true
+    }
+
     async fn get(&self, scope: &str, resource_id: &str) -> Result<Option<String>, String> {
         let key = Self::key(scope, resource_id);
         let value = self.entries.get(&key).and_then(|entry| {
@@ -71,6 +81,7 @@ impl ResourceAffinityStore for MemoryResourceAffinityStore {
 pub struct RedisResourceAffinityStore {
     connection: redis::aio::ConnectionManager,
     key_prefix: String,
+    healthy: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for RedisResourceAffinityStore {
@@ -89,26 +100,56 @@ impl RedisResourceAffinityStore {
             .get_connection_manager()
             .await
             .map_err(|error| error.to_string())?;
-        Ok(Arc::new(Self {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let store = Arc::new(Self {
             connection,
             key_prefix: "vllm-router:resource-affinity".to_string(),
-        }))
+            healthy,
+        });
+        Self::spawn_health_check(&store);
+        Ok(store)
     }
 
     fn key(&self, scope: &str, resource_id: &str) -> String {
         format!("{}:{scope}:{resource_id}", self.key_prefix)
     }
+
+    fn spawn_health_check(store: &Arc<Self>) {
+        let store = Arc::clone(store);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let mut connection = store.connection.clone();
+                let healthy = tokio::time::timeout(
+                    REDIS_OPERATION_TIMEOUT,
+                    redis::cmd("PING").query_async::<String>(&mut connection),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok());
+                store.healthy.store(healthy, Ordering::Release);
+            }
+        });
+    }
 }
 
 #[async_trait]
 impl ResourceAffinityStore for RedisResourceAffinityStore {
+    fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
     async fn get(&self, scope: &str, resource_id: &str) -> Result<Option<String>, String> {
         use redis::AsyncCommands;
         let mut connection = self.connection.clone();
-        connection
-            .get(self.key(scope, resource_id))
-            .await
-            .map_err(|error| error.to_string())
+        let result = tokio::time::timeout(
+            REDIS_OPERATION_TIMEOUT,
+            connection.get(self.key(scope, resource_id)),
+        )
+        .await
+        .map_err(|_| "Redis resource-affinity lookup timed out".to_string())?
+        .map_err(|error| error.to_string());
+        self.healthy.store(result.is_ok(), Ordering::Release);
+        result
     }
 
     async fn put(
@@ -120,24 +161,34 @@ impl ResourceAffinityStore for RedisResourceAffinityStore {
     ) -> Result<(), String> {
         use redis::AsyncCommands;
         let mut connection = self.connection.clone();
-        connection
-            .set_ex::<_, _, ()>(
+        let result = tokio::time::timeout(
+            REDIS_OPERATION_TIMEOUT,
+            connection.set_ex::<_, _, ()>(
                 self.key(scope, resource_id),
                 worker_url,
                 ttl.as_secs().max(1),
-            )
-            .await
-            .map_err(|error| error.to_string())
+            ),
+        )
+        .await
+        .map_err(|_| "Redis resource-affinity write timed out".to_string())?
+        .map_err(|error| error.to_string());
+        self.healthy.store(result.is_ok(), Ordering::Release);
+        result
     }
 
     async fn delete(&self, scope: &str, resource_id: &str) -> Result<(), String> {
         use redis::AsyncCommands;
         let mut connection = self.connection.clone();
-        connection
-            .del::<_, usize>(self.key(scope, resource_id))
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let result = tokio::time::timeout(
+            REDIS_OPERATION_TIMEOUT,
+            connection.del::<_, usize>(self.key(scope, resource_id)),
+        )
+        .await
+        .map_err(|_| "Redis resource-affinity delete timed out".to_string())?
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+        self.healthy.store(result.is_ok(), Ordering::Release);
+        result
     }
 }
 

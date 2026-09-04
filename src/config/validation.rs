@@ -27,6 +27,24 @@ impl ConfigValidator {
                 reason: "Must be greater than zero when resource affinity is enabled".to_string(),
             });
         }
+        if config.model_queue_timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "model_queue_timeout_secs".to_string(),
+                value: "0".to_string(),
+                reason: "must be greater than zero".to_string(),
+            });
+        }
+        if let Some((model, _)) = config
+            .model_concurrency_limits
+            .iter()
+            .find(|(model, limit)| model.trim().is_empty() || **limit == 0)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: format!("model_concurrency_limits.{model}"),
+                value: "0".to_string(),
+                reason: "model must be non-empty and limit must be greater than zero".to_string(),
+            });
+        }
 
         if let Some(discovery) = &config.discovery {
             Self::validate_discovery(discovery, &config.mode)?;

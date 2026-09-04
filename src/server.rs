@@ -23,7 +23,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{any, delete, get, post},
     serve, Json, Router,
 };
 use reqwest::Client;
@@ -736,16 +736,27 @@ pub fn build_app_with_request_tracing(
         .route("/workers/{url}", delete(delete_worker));
 
     // Build base app with all routes and middleware
-    let base_app = Router::new()
+    let mut base_app = Router::new()
         .merge(protected_routes)
         .merge(public_routes)
-        .merge(admin_routes)
-        .merge(worker_routes)
         // Request body size limiting
         .layer(DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             max_payload_size,
         ));
+
+    if app_state.context.router_config.enable_admin_api {
+        base_app = base_app.merge(admin_routes).merge(worker_routes);
+    } else {
+        base_app = base_app
+            .route("/add_worker", any(sink_handler))
+            .route("/remove_worker", any(sink_handler))
+            .route("/list_workers", any(sink_handler))
+            .route("/flush_cache", any(sink_handler))
+            .route("/get_loads", any(sink_handler))
+            .route("/workers", any(sink_handler))
+            .route("/workers/{url}", any(sink_handler));
+    }
 
     let base_app = if enable_request_tracing {
         base_app.layer(middleware::create_logging_layer())

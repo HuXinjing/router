@@ -240,6 +240,9 @@ impl Router {
                 }
             },
             resource_affinity: config::ResourceAffinityConfig::default(),
+            enable_admin_api: false,
+            model_concurrency_limits: std::collections::HashMap::new(),
+            model_queue_timeout_secs: 60,
         })
     }
 }

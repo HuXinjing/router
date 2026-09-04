@@ -39,6 +39,9 @@ impl TestContext {
             worker_startup_check_interval_secs: 1,
             discovery: None,
             resource_affinity: Default::default(),
+            enable_admin_api: true,
+            model_concurrency_limits: std::collections::HashMap::new(),
+            model_queue_timeout_secs: 60,
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
@@ -705,6 +708,28 @@ mod model_info_tests {
 #[cfg(test)]
 mod worker_management_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_management_is_disabled_by_default() {
+        let config = RouterConfig {
+            mode: RoutingMode::Regular {
+                worker_urls: vec![],
+            },
+            ..Default::default()
+        };
+        let ctx = TestContext::new_with_config(config, vec![]).await;
+        let app = ctx.create_app().await;
+        let request = Request::builder()
+            .method("POST")
+            .uri("/add_worker?url=http://example.invalid:8000")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        ctx.shutdown().await;
+    }
 
     #[tokio::test]
     async fn test_add_new_worker() {
@@ -1375,6 +1400,9 @@ mod error_tests {
             api_key_validation_urls: vec![],
             discovery: None,
             resource_affinity: Default::default(),
+            enable_admin_api: false,
+            model_concurrency_limits: std::collections::HashMap::new(),
+            model_queue_timeout_secs: 60,
             metrics: None,
             log_dir: None,
             log_level: None,
@@ -1735,6 +1763,9 @@ mod pd_mode_tests {
             worker_startup_check_interval_secs: 1,
             discovery: None,
             resource_affinity: Default::default(),
+            enable_admin_api: false,
+            model_concurrency_limits: std::collections::HashMap::new(),
+            model_queue_timeout_secs: 60,
             metrics: None,
             log_dir: None,
             intra_node_data_parallel_size: 1,
@@ -1901,6 +1932,9 @@ mod request_id_tests {
             worker_startup_check_interval_secs: 1,
             discovery: None,
             resource_affinity: Default::default(),
+            enable_admin_api: false,
+            model_concurrency_limits: std::collections::HashMap::new(),
+            model_queue_timeout_secs: 60,
             metrics: None,
             intra_node_data_parallel_size: 1,
             api_key: None,

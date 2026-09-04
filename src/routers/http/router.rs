@@ -32,7 +32,8 @@ use reqwest::Client;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tracing::{debug, error, info, warn};
 
 const RAW_ROUTING_PREFIX_LIMIT: usize = 1024 * 1024;
@@ -43,24 +44,111 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn multipart_model(prefix: &[u8]) -> Option<String> {
-    let marker = b"name=\"model\"";
-    let marker_pos = find_bytes(prefix, marker)?;
-    let value_start = marker_pos + find_bytes(&prefix[marker_pos..], b"\r\n\r\n")? + 4;
-    let value_end = value_start + find_bytes(&prefix[value_start..], b"\r\n")?;
-    std::str::from_utf8(&prefix[value_start..value_end])
-        .ok()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
+fn multipart_boundary(content_type: &str) -> Option<Vec<u8>> {
+    content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.trim().split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| value.trim().trim_matches('"').as_bytes().to_vec())
+    })
 }
 
+fn multipart_model(prefix: &[u8], content_type: &str) -> Option<String> {
+    let boundary = multipart_boundary(content_type)?;
+    let delimiter = [b"--".as_slice(), boundary.as_slice()].concat();
+    let mut cursor = 0;
+    while let Some(relative_start) = find_bytes(&prefix[cursor..], &delimiter) {
+        let part_start = cursor + relative_start + delimiter.len();
+        let headers_start = part_start + find_bytes(&prefix[part_start..], b"\r\n")? + 2;
+        let headers_end = headers_start + find_bytes(&prefix[headers_start..], b"\r\n\r\n")?;
+        let headers = std::str::from_utf8(&prefix[headers_start..headers_end]).ok()?;
+        let is_model = headers.lines().any(|line| {
+            let Some((name, value)) = line.split_once(':') else {
+                return false;
+            };
+            name.trim().eq_ignore_ascii_case("content-disposition")
+                && value.split(';').skip(1).any(|parameter| {
+                    parameter
+                        .trim()
+                        .split_once('=')
+                        .is_some_and(|(name, value)| {
+                            name.trim().eq_ignore_ascii_case("name")
+                                && value.trim().trim_matches('"') == "model"
+                        })
+                })
+        });
+        let value_start = headers_end + 4;
+        let next_delimiter = [b"\r\n".as_slice(), delimiter.as_slice()].concat();
+        let value_end = value_start + find_bytes(&prefix[value_start..], &next_delimiter)?;
+        if is_model {
+            return std::str::from_utf8(&prefix[value_start..value_end])
+                .ok()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        cursor = value_end + 2;
+    }
+    None
+}
+
+fn json_string_end(input: &[u8], start: usize) -> Option<usize> {
+    let mut escaped = false;
+    for (offset, byte) in input.get(start + 1..)?.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if *byte == b'\\' {
+            escaped = true;
+        } else if *byte == b'"' {
+            return Some(start + 1 + offset);
+        }
+    }
+    None
+}
+
+/// Extract a top-level `model` string without requiring the full JSON body.
 fn json_model(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()?
-        .get("model")?
-        .as_str()
-        .map(ToOwned::to_owned)
+    let mut cursor = 0;
+    let mut depth = 0usize;
+    while cursor < body.len() {
+        match body[cursor] {
+            b'{' => {
+                depth += 1;
+                cursor += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                cursor += 1;
+            }
+            b'"' => {
+                let end = json_string_end(body, cursor)?;
+                if depth == 1 {
+                    let key: String = serde_json::from_slice(&body[cursor..=end]).ok()?;
+                    let mut value_start = end + 1;
+                    while body.get(value_start).is_some_and(u8::is_ascii_whitespace) {
+                        value_start += 1;
+                    }
+                    if body.get(value_start) == Some(&b':') {
+                        value_start += 1;
+                        while body.get(value_start).is_some_and(u8::is_ascii_whitespace) {
+                            value_start += 1;
+                        }
+                        if key == "model" && body.get(value_start) == Some(&b'"') {
+                            let value_end = json_string_end(body, value_start)?;
+                            return serde_json::from_slice::<String>(
+                                &body[value_start..=value_end],
+                            )
+                            .ok()
+                            .filter(|value| !value.is_empty());
+                        }
+                    }
+                }
+                cursor = end + 1;
+            }
+            _ => cursor += 1,
+        }
+    }
+    None
 }
 
 fn video_resource_id(path: &str) -> Option<&str> {
@@ -97,6 +185,8 @@ pub struct Router {
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     resource_affinity_store: Option<Arc<dyn ResourceAffinityStore>>,
     resource_affinity_ttl: Duration,
+    model_concurrency_limits: HashMap<String, Arc<Semaphore>>,
+    model_queue_timeout: Duration,
 }
 
 impl Router {
@@ -247,7 +337,42 @@ impl Router {
             resource_affinity_ttl: Duration::from_secs(
                 ctx.router_config.resource_affinity.ttl_secs,
             ),
+            model_concurrency_limits: ctx
+                .router_config
+                .model_concurrency_limits
+                .iter()
+                .map(|(model, limit)| (model.clone(), Arc::new(Semaphore::new(*limit))))
+                .collect(),
+            model_queue_timeout: Duration::from_secs(ctx.router_config.model_queue_timeout_secs),
         })
+    }
+
+    async fn acquire_model_permit(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<Option<OwnedSemaphorePermit>, Response> {
+        let Some(semaphore) = model_id.and_then(|model| self.model_concurrency_limits.get(model))
+        else {
+            return Ok(None);
+        };
+        match tokio::time::timeout(
+            self.model_queue_timeout,
+            Arc::clone(semaphore).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(Some(permit)),
+            Ok(Err(_)) => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Model concurrency limiter closed",
+            )
+                .into_response()),
+            Err(_) => Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Model concurrency queue timed out",
+            )
+                .into_response()),
+        }
     }
 
     /// Get the current list of worker URLs
@@ -1765,11 +1890,17 @@ impl RouterTrait for Router {
         let healthy_count = workers.iter().filter(|w| w.is_healthy()).count();
         let total_workers = workers.len();
 
-        if healthy_count > 0 {
+        let affinity_store_healthy = self
+            .resource_affinity_store
+            .as_ref()
+            .is_none_or(|store| store.is_healthy());
+
+        if healthy_count > 0 && affinity_store_healthy {
             Json(serde_json::json!({
                 "status": "ready",
                 "healthy_workers": healthy_count,
-                "total_workers": total_workers
+                "total_workers": total_workers,
+                "resource_affinity_store": "ready"
             }))
             .into_response()
         } else {
@@ -1777,8 +1908,13 @@ impl RouterTrait for Router {
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
                     "status": "not_ready",
-                    "reason": "no healthy workers available",
-                    "total_workers": total_workers
+                    "reason": if healthy_count == 0 {
+                        "no healthy workers available"
+                    } else {
+                        "resource affinity store unavailable"
+                    },
+                    "total_workers": total_workers,
+                    "resource_affinity_store": if affinity_store_healthy { "ready" } else { "unavailable" }
                 })),
             )
                 .into_response()
@@ -1978,7 +2114,7 @@ impl RouterTrait for Router {
                     }
                 }
                 model_id = if content_type.starts_with("multipart/form-data") {
-                    multipart_model(&prefix)
+                    multipart_model(&prefix, &content_type)
                 } else {
                     json_model(&prefix)
                 };
@@ -2001,6 +2137,10 @@ impl RouterTrait for Router {
                 Some(model) => self.workers_for_model(model),
                 None => self.worker_registry.get_all(),
             },
+        };
+        let model_permit = match self.acquire_model_permit(model_id.as_deref()).await {
+            Ok(permit) => permit,
+            Err(response) => return response,
         };
         let available: Vec<Arc<dyn Worker>> = workers
             .into_iter()
@@ -2135,7 +2275,7 @@ impl RouterTrait for Router {
             if let Err(error) = self
                 .resource_affinity_store
                 .as_ref()
-                .expect("checked above")
+                .unwrap_or_else(|| unreachable!("resource affinity checked above"))
                 .put(
                     &affinity_scope,
                     &resource_id,
@@ -2171,30 +2311,30 @@ impl RouterTrait for Router {
             }
         }
         let worker_url = worker.url().to_string();
-        let registry = Arc::clone(&self.worker_registry);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
         tokio::spawn(async move {
+            let _model_permit = model_permit;
             let mut stream = upstream.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 match chunk {
                     Ok(bytes) => {
-                        if tx.send(Ok(bytes)).is_err() {
+                        if tx.send(Ok(bytes)).await.is_err() {
                             break;
                         }
                     }
                     Err(error) => {
-                        let _ = tx.send(Err(format!("Upstream response stream failed: {error}")));
+                        let _ = tx
+                            .send(Err(format!("Upstream response stream failed: {error}")))
+                            .await;
                         break;
                     }
                 }
             }
-            if let Some(worker) = registry.get_by_url(&worker_url) {
-                worker.decrement_load();
-                RouterMetrics::set_running_requests(&worker_url, worker.load());
-            }
+            worker.decrement_load();
+            RouterMetrics::set_running_requests(&worker_url, worker.load());
         });
 
-        let mut response = Response::new(Body::from_stream(UnboundedReceiverStream::new(rx)));
+        let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
         *response.status_mut() = status;
         *response.headers_mut() = response_headers;
         response
@@ -2209,19 +2349,33 @@ mod tests {
     #[test]
     fn extracts_model_from_multipart_prefix_without_reading_file_body() {
         let body = b"--boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nFLUX.2-dev\r\n--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"input.png\"\r\n\r\n";
-        assert_eq!(multipart_model(body).as_deref(), Some("FLUX.2-dev"));
+        assert_eq!(
+            multipart_model(body, "multipart/form-data; boundary=boundary").as_deref(),
+            Some("FLUX.2-dev")
+        );
     }
 
     #[test]
     fn does_not_confuse_other_multipart_fields_with_model() {
         let body = b"--boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmodel=not-a-model-field\r\n";
-        assert_eq!(multipart_model(body), None);
+        assert_eq!(
+            multipart_model(body, "multipart/form-data; boundary=boundary"),
+            None
+        );
     }
 
     #[test]
     fn extracts_model_from_json_body() {
         assert_eq!(
             json_model(br#"{"model":"FLUX.2-dev","prompt":"test"}"#).as_deref(),
+            Some("FLUX.2-dev")
+        );
+    }
+
+    #[test]
+    fn extracts_model_from_incomplete_large_json_prefix() {
+        assert_eq!(
+            json_model(br#"{"model":"FLUX.2-dev","image":"unfinished"#).as_deref(),
             Some("FLUX.2-dev")
         );
     }
@@ -2262,6 +2416,8 @@ mod tests {
             _load_monitor_handle: None,
             resource_affinity_store: None,
             resource_affinity_ttl: Duration::from_secs(86_400),
+            model_concurrency_limits: HashMap::new(),
+            model_queue_timeout: Duration::from_secs(60),
         }
     }
 
@@ -2308,6 +2464,24 @@ mod tests {
             .map(|model| model["id"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(ids, vec!["flux", "qwen"]);
+    }
+
+    #[tokio::test]
+    async fn per_model_concurrency_limits_are_independent() {
+        let mut router = create_test_regular_router();
+        router.model_queue_timeout = Duration::from_millis(10);
+        router
+            .model_concurrency_limits
+            .insert("video".to_string(), Arc::new(Semaphore::new(1)));
+        router
+            .model_concurrency_limits
+            .insert("image".to_string(), Arc::new(Semaphore::new(1)));
+
+        let video = router.acquire_model_permit(Some("video")).await.unwrap();
+        assert!(router.acquire_model_permit(Some("video")).await.is_err());
+        assert!(router.acquire_model_permit(Some("image")).await.is_ok());
+        drop(video);
+        assert!(router.acquire_model_permit(Some("video")).await.is_ok());
     }
 
     #[test]
@@ -2371,6 +2545,8 @@ mod tests {
             _load_monitor_handle: None,
             resource_affinity_store: None,
             resource_affinity_ttl: Duration::from_secs(86_400),
+            model_concurrency_limits: HashMap::new(),
+            model_queue_timeout: Duration::from_secs(60),
         }
     }
 
