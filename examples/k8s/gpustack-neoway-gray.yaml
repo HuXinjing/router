@@ -160,11 +160,11 @@ spec:
             # Limits are per Router replica. Size them with replica count and
             # backend capacity in mind.
             - --model-concurrency-limit
-            - Qwen--Qwen3.8-27B-FP8=32
+            - Qwen--Qwen3.8-27B-FP8=128
             - --model-concurrency-limit
-            - Qodo-Embed-1-1.5B=32
+            - Qodo-Embed-1-1.5B=256
             - --model-concurrency-limit
-            - FLUX.2-dev=1
+            - FLUX.2-dev=2
             - --model-concurrency-limit
             - minimax-h3=1
             - --model-concurrency-queue-timeout-secs
