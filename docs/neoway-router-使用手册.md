@@ -1,23 +1,23 @@
 # Neoway vLLM Router 使用手册
 
-适用版本：`vllm-router:0.1.15-neoway.5`
+适用版本：`vllm-router:0.1.15-neoway.6`
 
 ## 1. 文件和镜像
 
 镜像归档：
 
 ```text
-/data/ai-infra/images/vllm-router/neoway/vllm-router-0.1.15-neoway.5.tar.gz
+/data/ai-infra/images/vllm-router/neoway/vllm-router-0.1.15-neoway.6.tar.gz
 ```
 
 校验与导入：
 
 ```bash
 cd /data/ai-infra/images/vllm-router/neoway
-sha256sum vllm-router-0.1.15-neoway.5.tar.gz
-gzip -t vllm-router-0.1.15-neoway.5.tar.gz
-gzip -dc vllm-router-0.1.15-neoway.5.tar.gz | docker load
-docker run --rm vllm-router:0.1.15-neoway.5 vllm-router --version
+sha256sum vllm-router-0.1.15-neoway.6.tar.gz
+gzip -t vllm-router-0.1.15-neoway.6.tar.gz
+gzip -dc vllm-router-0.1.15-neoway.6.tar.gz | docker load
+docker run --rm vllm-router:0.1.15-neoway.6 vllm-router --version
 ```
 
 归档 SHA-256 请以同目录交付的 `SHA256SUMS` 为准。
@@ -67,6 +67,7 @@ vllm-router \
   --selector runtime.gpustack.ai/workload \
   --service-discovery-discover-models \
   --service-discovery-check-interval-secs 5 \
+  --require-model-for-multi-model-routing \
   --enable-resource-affinity \
   --resource-affinity-redis-url redis://redis.vllm-router-system.svc.cluster.local:6379
 ```
@@ -199,6 +200,8 @@ Router 会在创建成功后记录 `video_id -> worker`，查询、下载和删�
 额度按模型隔离，因此视频或图片任务不会占用对话模型的额度。限制值是每个 Router 副本的本地上限；部署多个 Router 副本时，应结合副本数和后端容量设置。全局并发限制仍用于保护 Router 进程本身。
 
 Worker 管理接口默认不在数据面注册。只有在受信网络中确实需要通过 HTTP 动态管理 Worker 时，才使用 `--enable-admin-api`；面向公网的入口不应开启该选项。
+
+`--require-model-for-multi-model-routing` 用于多模型部署。当已注册 Worker 包含两个或更多不同模型时，缺少 `model` 的新推理请求会返回 HTTP 400，避免某个模型不健康或熔断时请求被送到其他多模态 Worker。单模型或同模型多副本仍允许省略 `model`；视频任务查询、下载和删除依据资源归属路由，不要求重复传入 `model`。
 
 ## 9. 内存与 Redis 模式
 

@@ -132,7 +132,7 @@ spec:
                     app: multimodal-vllm-router
       containers:
         - name: router
-          image: docker.io/library/vllm-router:0.1.15-neoway.5
+          image: docker.io/library/vllm-router:0.1.15-neoway.6
           imagePullPolicy: Never
           command: ["vllm-router"]
           args:
@@ -152,6 +152,7 @@ spec:
             - --service-discovery-discover-models
             - --service-discovery-check-interval-secs
             - "5"
+            - --require-model-for-multi-model-routing
             - --enable-resource-affinity
             - --resource-affinity-redis-url
             - redis://redis.vllm-router-neoway.svc.cluster.local:6379

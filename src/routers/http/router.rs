@@ -224,6 +224,7 @@ pub struct Router {
     resource_affinity_ttl: Duration,
     model_concurrency_limits: HashMap<String, Arc<Semaphore>>,
     model_queue_timeout: Duration,
+    require_model_for_multi_model_routing: bool,
 }
 
 struct TypedRequestExecution {
@@ -387,6 +388,9 @@ impl Router {
                 .map(|(model, limit)| (model.clone(), Arc::new(Semaphore::new(*limit))))
                 .collect(),
             model_queue_timeout: Duration::from_secs(ctx.router_config.model_queue_timeout_secs),
+            require_model_for_multi_model_routing: ctx
+                .router_config
+                .require_model_for_multi_model_routing,
         })
     }
 
@@ -416,6 +420,31 @@ impl Router {
             )
                 .into_response()),
         }
+    }
+
+    fn requires_explicit_model(&self, model_id: Option<&str>) -> bool {
+        if !self.require_model_for_multi_model_routing
+            || model_id.is_some_and(|model| !model.trim().is_empty())
+        {
+            return false;
+        }
+
+        self.worker_registry
+            .get_all()
+            .into_iter()
+            .map(|worker| worker.model_id().trim().to_string())
+            .filter(|model| !model.is_empty() && model != "unknown")
+            .collect::<BTreeSet<_>>()
+            .len()
+            > 1
+    }
+
+    fn missing_model_response() -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            "The 'model' field is required when multiple models are available",
+        )
+            .into_response()
     }
 
     /// Get the current list of worker URLs
@@ -792,6 +821,9 @@ impl Router {
         model_id: Option<&str>,
     ) -> Response {
         let start = Instant::now();
+        if self.requires_explicit_model(model_id) {
+            return Self::missing_model_response();
+        }
         let is_stream = typed_req.is_stream();
         let text = typed_req.extract_text_for_routing();
         let model_permit = match self.acquire_model_permit(model_id).await {
@@ -2202,6 +2234,13 @@ impl RouterTrait for Router {
             }
         }
 
+        // Resource follow-up requests route by their persisted owner and do not
+        // need a model. New inference requests must be unambiguous when strict
+        // multi-model routing is enabled.
+        if affinity_owner.is_none() && self.requires_explicit_model(model_id.as_deref()) {
+            return Self::missing_model_response();
+        }
+
         let workers = match affinity_owner.as_deref() {
             Some(owner) => self.worker_registry.get_by_url(owner).into_iter().collect(),
             None => match model_id.as_deref() {
@@ -2590,6 +2629,7 @@ mod tests {
             resource_affinity_ttl: Duration::from_secs(86_400),
             model_concurrency_limits: HashMap::new(),
             model_queue_timeout: Duration::from_secs(60),
+            require_model_for_multi_model_routing: false,
         }
     }
 
@@ -2601,6 +2641,56 @@ mod tests {
         assert_eq!(urls.len(), 2);
         assert!(urls.contains(&"http://worker1:8080".to_string()));
         assert!(urls.contains(&"http://worker2:8080".to_string()));
+    }
+
+    fn register_model_worker(router: &Router, url: &str, model: &str, healthy: bool) {
+        let mut labels = HashMap::new();
+        labels.insert("model_id".to_string(), model.to_string());
+        let worker =
+            Arc::new(BasicWorker::new(url.to_string(), WorkerType::Regular).with_labels(labels));
+        worker.set_healthy(healthy);
+        router.worker_registry.register(worker);
+    }
+
+    #[test]
+    fn strict_routing_requires_model_only_for_multiple_registered_models() {
+        let mut router = create_test_regular_router();
+        router.require_model_for_multi_model_routing = true;
+
+        register_model_worker(&router, "http://model-a-1:8080", "model-a", true);
+        register_model_worker(&router, "http://model-a-2:8080", "model-a", true);
+        assert!(!router.requires_explicit_model(None));
+
+        // Circuit-breaker or health state must not make an ambiguous request
+        // eligible for a different model while the requested model is down.
+        register_model_worker(&router, "http://model-b-unhealthy:8080", "model-b", false);
+        assert!(router.requires_explicit_model(None));
+        assert!(!router.requires_explicit_model(Some("model-a")));
+    }
+
+    #[test]
+    fn strict_routing_is_opt_in() {
+        let router = create_test_regular_router();
+        register_model_worker(&router, "http://model-a:8080", "model-a", true);
+        register_model_worker(&router, "http://model-b:8080", "model-b", true);
+        assert!(!router.requires_explicit_model(None));
+    }
+
+    #[tokio::test]
+    async fn raw_multi_model_request_without_model_is_rejected_before_proxying() {
+        let mut router = create_test_regular_router();
+        router.require_model_for_multi_model_routing = true;
+        register_model_worker(&router, "http://model-a:8080", "model-a", true);
+        register_model_worker(&router, "http://model-b:8080", "model-b", true);
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/videos")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"prompt":"test"}"#))
+            .unwrap();
+        let response = router.route_raw(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -2734,6 +2824,7 @@ mod tests {
             resource_affinity_ttl: Duration::from_secs(86_400),
             model_concurrency_limits: HashMap::new(),
             model_queue_timeout: Duration::from_secs(60),
+            require_model_for_multi_model_routing: false,
         }
     }
 

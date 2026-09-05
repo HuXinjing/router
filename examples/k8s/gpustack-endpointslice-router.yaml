@@ -66,7 +66,7 @@ spec:
                     app: multimodal-vllm-router
       containers:
         - name: router
-          image: vllm-router:0.1.15-neoway.5
+          image: vllm-router:0.1.15-neoway.6
           args:
             - --host
             - 0.0.0.0
@@ -84,6 +84,7 @@ spec:
             - --service-discovery-discover-models
             - --service-discovery-check-interval-secs
             - "5"
+            - --require-model-for-multi-model-routing
             - --enable-resource-affinity
             - --resource-affinity-redis-url
             - redis://redis.vllm-router-system.svc.cluster.local:6379

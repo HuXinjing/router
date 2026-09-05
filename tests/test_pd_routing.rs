@@ -114,6 +114,7 @@ mod test_pd_routing {
                 enable_admin_api: false,
                 model_concurrency_limits: std::collections::HashMap::new(),
                 model_queue_timeout_secs: 60,
+                require_model_for_multi_model_routing: false,
                 metrics: None,
                 log_dir: None,
                 log_level: None,

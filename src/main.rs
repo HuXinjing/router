@@ -378,6 +378,10 @@ struct CliArgs {
     /// Maximum seconds a request waits for its model concurrency permit
     #[arg(long = "model-concurrency-queue-timeout-secs", default_value_t = 60)]
     model_queue_timeout_secs: u64,
+
+    /// Require requests to specify a model when multiple models are routable
+    #[arg(long, default_value_t = false)]
+    require_model_for_multi_model_routing: bool,
 }
 
 impl CliArgs {
@@ -639,6 +643,7 @@ impl CliArgs {
             enable_admin_api: self.enable_admin_api,
             model_concurrency_limits: self.parse_model_concurrency_limits()?,
             model_queue_timeout_secs: self.model_queue_timeout_secs,
+            require_model_for_multi_model_routing: self.require_model_for_multi_model_routing,
         })
     }
 

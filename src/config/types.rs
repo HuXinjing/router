@@ -92,6 +92,10 @@ pub struct RouterConfig {
     /// Maximum time to wait for a per-model concurrency permit.
     #[serde(default = "default_model_queue_timeout_secs")]
     pub model_queue_timeout_secs: u64,
+    /// Reject requests without an explicit model when multiple distinct models are registered.
+    /// Disabled by default to preserve upstream single-model compatibility.
+    #[serde(default)]
+    pub require_model_for_multi_model_routing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -524,6 +528,7 @@ impl Default for RouterConfig {
             enable_admin_api: false,
             model_concurrency_limits: HashMap::new(),
             model_queue_timeout_secs: default_model_queue_timeout_secs(),
+            require_model_for_multi_model_routing: false,
         }
     }
 }
@@ -1103,6 +1108,7 @@ mod tests {
             enable_admin_api: false,
             model_concurrency_limits: HashMap::new(),
             model_queue_timeout_secs: 60,
+            require_model_for_multi_model_routing: false,
         };
 
         assert!(config.mode.is_pd_mode());
@@ -1173,6 +1179,7 @@ mod tests {
             enable_admin_api: false,
             model_concurrency_limits: HashMap::new(),
             model_queue_timeout_secs: 60,
+            require_model_for_multi_model_routing: false,
         };
 
         assert!(!config.mode.is_pd_mode());
@@ -1240,6 +1247,7 @@ mod tests {
             enable_admin_api: false,
             model_concurrency_limits: HashMap::new(),
             model_queue_timeout_secs: 60,
+            require_model_for_multi_model_routing: false,
         };
 
         assert!(config.has_service_discovery());

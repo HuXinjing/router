@@ -243,6 +243,7 @@ impl Router {
             enable_admin_api: false,
             model_concurrency_limits: std::collections::HashMap::new(),
             model_queue_timeout_secs: 60,
+            require_model_for_multi_model_routing: false,
         })
     }
 }
