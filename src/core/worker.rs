@@ -409,6 +409,11 @@ impl Worker for BasicWorker {
             }
         };
 
+        // Health probes are independent evidence that the service is reachable.
+        // Feed them into the half-open state machine so an open circuit can
+        // recover even though normal routing correctly excludes that worker.
+        self.circuit_breaker.record_probe_outcome(health_result);
+
         if health_result {
             // Health check succeeded
             self.consecutive_failures.store(0, Ordering::Release);

@@ -271,6 +271,19 @@ impl CircuitBreaker {
         }
     }
 
+    /// Record an independent service probe outcome.
+    ///
+    /// Probes do not affect a closed circuit's request-failure counters. Once
+    /// the open timeout has elapsed, however, they drive the half-open state
+    /// machine so a recovered service can close without receiving traffic.
+    pub fn record_probe_outcome(&self, success: bool) {
+        if success {
+            self.record_test_success();
+        } else {
+            self.record_test_failure();
+        }
+    }
+
     /// Reset the circuit breaker to closed state
     pub fn reset(&self) {
         self.transition_to(CircuitState::Closed);
@@ -438,6 +451,39 @@ mod tests {
         // Circuit should reopen immediately
         assert_eq!(cb.state(), CircuitState::Open);
         assert!(!cb.can_execute());
+    }
+
+    #[test]
+    fn test_probe_outcomes_recover_open_circuit() {
+        let cb = CircuitBreaker::with_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 2,
+            timeout_duration: Duration::from_millis(20),
+            ..Default::default()
+        });
+
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        thread::sleep(Duration::from_millis(40));
+
+        cb.record_probe_outcome(true);
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        cb.record_probe_outcome(true);
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn test_failed_probe_keeps_recovered_trial_open() {
+        let cb = CircuitBreaker::with_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_duration: Duration::from_millis(20),
+            ..Default::default()
+        });
+
+        cb.record_failure();
+        thread::sleep(Duration::from_millis(40));
+        cb.record_probe_outcome(false);
+        assert_eq!(cb.state(), CircuitState::Open);
     }
 
     #[test]

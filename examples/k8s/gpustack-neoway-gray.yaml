@@ -132,7 +132,7 @@ spec:
                     app: multimodal-vllm-router
       containers:
         - name: router
-          image: docker.io/library/vllm-router:0.1.15-neoway.4
+          image: docker.io/library/vllm-router:0.1.15-neoway.5
           imagePullPolicy: Never
           command: ["vllm-router"]
           args:

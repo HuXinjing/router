@@ -44,6 +44,37 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// Classify an upstream response for circuit-breaker accounting.
+///
+/// An async resource endpoint may represent an application failure as a
+/// structured resource document while using a 5xx HTTP status. A JSON object
+/// containing both a resource `status` and a non-null structured `error` proves
+/// that the worker served the request; it must not be treated as transport or
+/// worker unavailability. This rule is independent of model names and
+/// provider-specific error messages.
+fn upstream_response_succeeded_for_worker(
+    status: StatusCode,
+    is_async_resource: bool,
+    body: Option<&[u8]>,
+) -> bool {
+    if status.is_success() || status.is_client_error() {
+        return true;
+    }
+    if !status.is_server_error() || !is_async_resource {
+        return false;
+    }
+
+    body.and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .is_some_and(|value| {
+            value.as_object().is_some_and(|object| {
+                object
+                    .get("status")
+                    .is_some_and(|status| status.is_string())
+                    && object.get("error").is_some_and(|error| error.is_object())
+            })
+        })
+}
+
 fn multipart_boundary(content_type: &str) -> Option<Vec<u8>> {
     content_type.split(';').skip(1).find_map(|parameter| {
         let (name, value) = parameter.trim().split_once('=')?;
@@ -1910,9 +1941,12 @@ impl RouterTrait for Router {
     }
 
     fn readiness(&self) -> Response {
-        // Regular router is ready if it has at least one healthy worker
+        // A healthy worker with an open circuit cannot serve traffic. Report
+        // readiness from effective availability while retaining both counts
+        // for operators diagnosing health/circuit disagreements.
         let workers = self.worker_registry.get_all();
         let healthy_count = workers.iter().filter(|w| w.is_healthy()).count();
+        let available_count = workers.iter().filter(|w| w.is_available()).count();
         let total_workers = workers.len();
 
         let affinity_store_healthy = self
@@ -1920,10 +1954,11 @@ impl RouterTrait for Router {
             .as_ref()
             .is_none_or(|store| store.is_healthy());
 
-        if healthy_count > 0 && affinity_store_healthy {
+        if available_count > 0 && affinity_store_healthy {
             Json(serde_json::json!({
                 "status": "ready",
                 "healthy_workers": healthy_count,
+                "available_workers": available_count,
                 "total_workers": total_workers,
                 "resource_affinity_store": "ready"
             }))
@@ -1933,11 +1968,13 @@ impl RouterTrait for Router {
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
                     "status": "not_ready",
-                    "reason": if healthy_count == 0 {
-                        "no healthy workers available"
+                    "reason": if available_count == 0 {
+                        "no routable workers available"
                     } else {
                         "resource affinity store unavailable"
                     },
+                    "healthy_workers": healthy_count,
+                    "available_workers": available_count,
                     "total_workers": total_workers,
                     "resource_affinity_store": if affinity_store_healthy { "ready" } else { "unavailable" }
                 })),
@@ -2263,8 +2300,63 @@ impl RouterTrait for Router {
 
         let status =
             StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        worker.record_outcome(status.is_success() || status.is_client_error());
         let response_headers = header_utils::preserve_response_headers(upstream.headers());
+
+        // Inspect only bounded structured error responses from async resource
+        // endpoints. This separates task failures from worker failures without
+        // buffering arbitrary or unbounded upstream bodies.
+        let inspect_async_error = affinity_resource_id.is_some()
+            && status.is_server_error()
+            && upstream
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/json"))
+            && upstream
+                .content_length()
+                .is_some_and(|length| length <= RAW_ROUTING_PREFIX_LIMIT as u64);
+        if inspect_async_error {
+            let body = match upstream.bytes().await {
+                Ok(body) if body.len() <= RAW_ROUTING_PREFIX_LIMIT => body,
+                Ok(_) => {
+                    worker.record_outcome(false);
+                    worker.decrement_load();
+                    RouterMetrics::set_running_requests(worker.url(), worker.load());
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "Async resource response exceeded the classification limit",
+                    )
+                        .into_response();
+                }
+                Err(error) => {
+                    worker.record_outcome(false);
+                    worker.decrement_load();
+                    RouterMetrics::set_running_requests(worker.url(), worker.load());
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("Failed to read async resource response: {error}"),
+                    )
+                        .into_response();
+                }
+            };
+            worker.record_outcome(upstream_response_succeeded_for_worker(
+                status,
+                true,
+                Some(&body),
+            ));
+            worker.decrement_load();
+            RouterMetrics::set_running_requests(worker.url(), worker.load());
+            let mut response = Response::new(Body::from(body));
+            *response.status_mut() = status;
+            *response.headers_mut() = response_headers;
+            return response;
+        }
+
+        worker.record_outcome(upstream_response_succeeded_for_worker(
+            status,
+            affinity_resource_id.is_some(),
+            None,
+        ));
 
         let is_video_create = method == Method::POST && parts.uri.path() == "/v1/videos";
         if is_video_create && self.resource_affinity_store.is_some() && status.is_success() {
@@ -2379,6 +2471,31 @@ impl RouterTrait for Router {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn async_resource_application_failure_does_not_penalize_worker() {
+        let body =
+            br#"{"id":"job-1","status":"failed","error":{"code":500,"message":"invalid input"}}"#;
+        assert!(upstream_response_succeeded_for_worker(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            true,
+            Some(body)
+        ));
+    }
+
+    #[test]
+    fn unstructured_server_errors_still_penalize_worker() {
+        assert!(!upstream_response_succeeded_for_worker(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            true,
+            Some(br#"{"detail":"internal error"}"#)
+        ));
+        assert!(!upstream_response_succeeded_for_worker(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            false,
+            Some(br#"{"status":"failed","error":{"message":"x"}}"#)
+        ));
+    }
 
     #[test]
     fn extracts_model_from_multipart_prefix_without_reading_file_body() {
@@ -2548,6 +2665,21 @@ mod tests {
         let url = result.unwrap();
         // DashMap doesn't guarantee order, so just check we get one of the workers
         assert!(url == "http://worker1:8080" || url == "http://worker2:8080");
+    }
+
+    #[tokio::test]
+    async fn readiness_reports_open_circuits_as_unavailable() {
+        let router = create_test_regular_router();
+        for worker in router.worker_registry.get_all() {
+            worker.circuit_breaker().force_open();
+        }
+
+        let response = router.readiness();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["healthy_workers"], 2);
+        assert_eq!(value["available_workers"], 0);
     }
 
     #[tokio::test]
@@ -2838,6 +2970,29 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         (format!("http://{}", addr), handle)
+    }
+
+    #[tokio::test]
+    async fn health_probe_recovers_worker_circuit_after_timeout() {
+        let (url, _handle) = start_healthy_mock_server().await;
+        let worker = BasicWorker::new(url, WorkerType::Regular).with_circuit_breaker_config(
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_millis(20),
+                window_duration: Duration::from_secs(60),
+            },
+        );
+        worker.record_outcome(false);
+        assert!(!worker.is_available());
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        worker.check_health_async().await.unwrap();
+        assert_eq!(
+            worker.circuit_breaker().state(),
+            crate::core::CircuitState::Closed
+        );
+        assert!(worker.is_available());
     }
 
     #[tokio::test]
